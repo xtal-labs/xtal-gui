@@ -254,18 +254,6 @@ fn handle_blockchain_event(app: &AppHandle, event: BlockchainEvent) {
         BlockchainEvent::ReadyForSync => {
             debug!("Blockchain ready for sync");
         }
-
-        BlockchainEvent::BlockRemoved { .. } => {
-            // Handled via ChainReorganized
-        }
-
-        BlockchainEvent::FruitAdded {
-            epoch: _,
-            fruit_hash: _,
-            tx_hashes,
-        } => {
-            debug!("Fruit added with {} transactions", tx_hashes.len());
-        }
     }
 }
 
