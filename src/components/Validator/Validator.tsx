@@ -47,6 +47,7 @@ import {
   type UnstakeOption,
 } from "./ValidatorModals";
 import { useValidatorStore, useUiStore, useGatewayStore } from "@/stores";
+import { refreshValidatorBalance } from "@/stores/walletSession";
 import { tauriCommand, useTauriCommand } from "@/hooks";
 import { cn, formatXtalExact, formatTimeAgo, parseXtalToShards, copyToClipboard, toShards, addShards } from "@/lib/utils";
 import { getFruitColor } from "@/lib/fruitColors";
@@ -61,7 +62,6 @@ import type {
   ValidatorWalletCreationResult,
   NetworkValidatorStats,
   ValidatorEarnings,
-  ValidatorBalanceInfo,
   CageConfig,
   ContractInfo,
   FruitProductionStats,
@@ -397,7 +397,6 @@ export default function Validator() {
   const setCreationResult = useValidatorStore((state) => state.setCreationResult);
   const setNetworkStats = useValidatorStore((state) => state.setNetworkStats);
   const setValidatorEarnings = useValidatorStore((state) => state.setValidatorEarnings);
-  const setBalanceInfo = useValidatorStore((state) => state.setBalanceInfo);
   const startSession = useValidatorStore((state) => state.startSession);
   const reset = useValidatorStore((state) => state.reset);
 
@@ -771,20 +770,11 @@ export default function Validator() {
   const fetchBalanceInfo = useCallback(async () => {
     if (!address) return;
     try {
-      const info = await tauriCommand<ValidatorBalanceInfo>("get_validator_balance_info", { address });
-      setBalanceInfo({
-        availableBalance: info.availableBalance,
-        withdrawableStake: info.withdrawableStake ?? info.matureStake,
-        pendingStake: info.pendingStake,
-        totalStake: info.totalStake,
-        pendingUnstake: info.pendingUnstake,
-        immatureBalance: info.immatureBalance,
-        sponsoredStake: info.sponsoredStake ?? [],
-      });
+      await refreshValidatorBalance(address);
     } catch (err) {
       console.error("Failed to fetch balance info:", err);
     }
-  }, [address, setBalanceInfo]);
+  }, [address]);
 
   // Load one page of validator transaction history into the store.
   // Throws on failure so callers can decide how loudly to report it.

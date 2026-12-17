@@ -383,9 +383,9 @@ export interface WalletImportRequest {
 }
 
 export interface WalletStatus {
-  is_loaded: boolean;
-  wallet_name: string | null;
-  primary_address: string | null;
+  isLoaded: boolean;
+  walletName: string | null;
+  primaryAddress: string | null;
 }
 
 /**
@@ -426,7 +426,7 @@ export interface MempoolTransactionDetail {
 
 /** Result of importing a raw Ed25519 key or CAGE signer file */
 export interface SignerImportResult {
-  wallet_name: string;
+  walletName: string;
   address: string;
-  public_key_hex: string;
+  publicKeyHex: string;
 }

@@ -29,6 +29,7 @@ import { cn, formatXtalFull } from "@/lib/utils";
 import { useUiStore, useBlockchainStore, useNetworkStore, useMiningStore, useWalletStore, useValidatorStore, useDashboardStore, useTourStore, type Tab, type NodeConnectionState } from "@/stores";
 import { useNodeWebSocket, useTauriEvent, useMediaQuery, type WebSocketMessage } from "@/hooks";
 import { tauriCommand } from "@/hooks/useTauriCommand";
+import { restoreWalletSessions } from "@/stores/walletSession";
 import { useDiagnosticMonitor, useRenderTracker } from "@/hooks/useDiagnosticMonitor";
 import type {
   BlockSummary,
@@ -41,7 +42,6 @@ import type {
   StartupStatus,
   SyncProgress,
   GuiConfig,
-  WalletStatus,
   NodeWsMessage,
 } from "@/types";
 
@@ -480,7 +480,7 @@ function AppContent() {
   const setWalletBalance = useWalletStore((state) => state.setBalance);
   const setWalletAddresses = useWalletStore((state) => state.setAddresses);
   const setWalletTransactionPage = useWalletStore((state) => state.setTransactionPage);
-  const setAvailableWallets = useWalletStore((state) => state.setAvailableWallets);
+  const availableWallets = useWalletStore((state) => state.availableWallets);
   const triggerWalletRefresh = useWalletStore((state) => state.triggerRefresh);
 
   const validatorIsLoaded = useValidatorStore((state) => state.isLoaded);
@@ -954,23 +954,7 @@ function AppContent() {
         console.log("[App] API port:", port);
         setApiPort(port);
 
-        // Initialize wallet state and menu at startup
-        try {
-          const wallets = await tauriCommand<string[]>("list_wallets");
-          setAvailableWallets(wallets);
-
-          const walletStatus = await tauriCommand<WalletStatus>("get_wallet_status");
-          if (walletStatus.is_loaded && walletStatus.wallet_name) {
-            setWalletLoaded(true, walletStatus.wallet_name);
-          }
-
-          await tauriCommand("sync_wallet_menu", {
-            walletLoaded: walletStatus.is_loaded,
-            availableWallets: wallets,
-          });
-        } catch (walletErr) {
-          console.error("Failed to initialize wallet:", walletErr);
-        }
+        await restoreWalletSessions();
       } catch (err) {
         console.error("Failed to initialize:", err);
         setInitError(err instanceof Error ? err.message : String(err));
@@ -988,6 +972,16 @@ function AppContent() {
       }
     };
   }, [hydrateToastsEnabled, hydrateAdvancedMode, setNeedsSetup, setIsInitializing]);
+
+  // The wallet can change from the Mining panel or native menu while the
+  // Wallet panel is unmounted. Keep one menu sync tied to the current store.
+  useEffect(() => {
+    if (apiPort === null || isInitializing) return;
+    tauriCommand("sync_wallet_menu", {
+      walletLoaded: walletIsLoaded,
+      availableWallets,
+    }).catch((err) => console.error("Failed to sync wallet menu:", err));
+  }, [apiPort, isInitializing, walletIsLoaded, availableWallets]);
 
   // Poll the chain-health verdict once the node is up. A caught-up node that
   // restarts with nothing to fetch rests at the Idle sync phase forever, and

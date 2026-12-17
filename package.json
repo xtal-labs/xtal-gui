@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:wallet": "esbuild tests/walletSession.test.ts --bundle --platform=node --outfile=node_modules/.cache/walletSession.test.cjs && node --test node_modules/.cache/walletSession.test.cjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

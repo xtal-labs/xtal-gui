@@ -42,6 +42,7 @@ import { AmountDisplay, StatusBadge, TransactionList } from "@/components/common
 import { TourButton } from "@/components/Tour";
 import { walletChapter } from "@/components/Tour/chapters/wallet";
 import { useWalletStore, useUiStore, useTourStore } from "@/stores";
+import { restoreLoadedWallet } from "@/stores/walletSession";
 import { tauriCommand } from "@/hooks";
 
 import { cn, toShards, addShards } from "@/lib/utils";
@@ -51,7 +52,6 @@ import type {
   VmAccountBalance,
   Address,
   VmAddress,
-  WalletStatus,
   TransactionHistoryResponse,
   SignerImportResult,
 } from "@/types";
@@ -143,8 +143,8 @@ interface WalletCreationResult {
 }
 
 interface WalletLoadResult {
-  wallet_name: string;
-  primary_address: string;
+  walletName: string;
+  primaryAddress: string;
 }
 
 export default function Wallet() {
@@ -270,11 +270,6 @@ export default function Wallet() {
   const [fileImportProcessing, setFileImportProcessing] = useState(false);
   const [fileImportError, setFileImportError] = useState<string | null>(null);
 
-  // Debug: Track walletName changes
-  useEffect(() => {
-    console.log('[Wallet] walletName changed to:', walletName);
-  }, [walletName]);
-
   useEffect(() => {
     activeSubTabRef.current = activeSubTab;
   }, [activeSubTab]);
@@ -291,14 +286,13 @@ export default function Wallet() {
     vmTransactionPageRef.current = vmTransactionPagination.currentPage;
   }, [vmTransactionPagination.currentPage]);
 
-  // Check wallet status on mount only if not already loaded AND no wallet name exists
-  // This prevents overwriting good state with potentially null backend response
+  // Retry a missed startup status when opening the panel.
   useEffect(() => {
-    if (!isLoaded && !walletName) {
-      checkWalletStatus();
+    if (!useWalletStore.getState().isLoaded) {
+      restoreLoadedWallet().catch((err) => console.error("Failed to check wallet status:", err));
     }
     fetchAvailableWallets();
-  }, [isLoaded, walletName]);
+  }, []);
 
   // Sync selectedWallet from menu-triggered modal open
   useEffect(() => {
@@ -321,24 +315,8 @@ export default function Wallet() {
     try {
       const wallets = await tauriCommand<string[]>("list_wallets");
       setAvailableWallets(wallets);
-      // Immediately sync menu with fetched wallets
-      await tauriCommand("sync_wallet_menu", {
-        walletLoaded: isLoaded,
-        availableWallets: wallets,
-      });
     } catch (err) {
       console.error("Failed to list wallets:", err);
-    }
-  };
-
-  const checkWalletStatus = async () => {
-    console.log('[Wallet] checkWalletStatus called');
-    try {
-      const status = await tauriCommand<WalletStatus>("get_wallet_status");
-      console.log('[Wallet] get_wallet_status returned:', status);
-      setLoaded(status.is_loaded, status.wallet_name);
-    } catch (err) {
-      console.error("Failed to check wallet status:", err);
     }
   };
 
@@ -590,10 +568,7 @@ export default function Wallet() {
       const result = await tauriCommand<WalletLoadResult>("load_wallet", {
         walletName: selectedWallet,
       });
-      console.log('[Wallet] load_wallet result:', result);
-      // Use selectedWallet as fallback if backend doesn't return name
-      const walletNameToUse = result.wallet_name || selectedWallet;
-      setLoaded(true, walletNameToUse);
+      setLoaded(true, result.walletName || selectedWallet);
       closeModal();
       setSelectedWallet(null);
     } catch (err) {
@@ -774,7 +749,7 @@ export default function Wallet() {
       addToast({
         type: "success",
         title: "Key imported",
-        message: `Signer wallet "${result.wallet_name}" is available to load`,
+        message: `Signer wallet "${result.walletName}" is available to load`,
         duration: 3000,
       });
     } catch (err) {
@@ -959,19 +934,6 @@ export default function Wallet() {
       setIsLoading(false);
     }
   };
-
-  // Note: Menu events (menu:unload_wallet, etc.) are now
-  // handled in App.tsx to ensure they work regardless of which tab is active.
-
-  // Sync menu state with wallet state
-  useEffect(() => {
-    tauriCommand("sync_wallet_menu", {
-      walletLoaded: isLoaded,
-      availableWallets: availableWallets,
-    }).catch((err) => {
-      console.error("Failed to sync wallet menu:", err);
-    });
-  }, [isLoaded, availableWallets]);
 
   // =========================================================================
   // Sub-tab content renderers
