@@ -11,6 +11,11 @@ _Released {{DATE}}_
 The desktop app embeds the node library, so the backend changes below also
 apply when synchronizing and mining through Crystal's GUI.
 
+- The bundled RocksDB engine moves from 8.10.0 to 11.8.1. If you may need
+  to downgrade, stop the node and back up its data directory before upgrading.
+  Older releases cannot read the new table format. Restore the backup before
+  running an older release.
+
 #### Fee-based fruit selection and spend admission arbitration
 
 - Miner stem template selection drops the floating-point hybrid score for an
