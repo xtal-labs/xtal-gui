@@ -1,10 +1,25 @@
+import { getVersion } from '@tauri-apps/api/app';
 import { Sparkles, Shield, Zap, ArrowRight } from 'lucide-react';
+import { useEffect, useState } from 'react';
 
 interface WelcomeStepProps {
   onNext: () => void;
 }
 
 export function WelcomeStep({ onNext }: WelcomeStepProps) {
+  // Track the app version from the Tauri build (Cargo.toml) so this line can
+  // never drift out of sync with the packaged version the way a hardcoded
+  // string did.
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => getVersion())
+      .then((v) => { if (!cancelled) setAppVersion(v); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
   return (
     <div className="text-center animate-[fade-in-up_0.5s_ease-out]">
       {/* Crystal logo/icon */}
@@ -80,7 +95,7 @@ export function WelcomeStep({ onNext }: WelcomeStepProps) {
 
       {/* Version info */}
       <p className="mt-4 sm:mt-8 max-h-[560px]:mt-3 text-xs text-muted-foreground opacity-60">
-        Crystal v0.1.0 &middot; First-time setup
+        Crystal{appVersion ? ` v${appVersion}` : ''} &middot; First-time setup
       </p>
     </div>
   );

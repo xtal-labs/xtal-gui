@@ -6,30 +6,67 @@ _Released {{DATE}}_
 
 ## ✨ What's Changed
 
-### Bundled backend: xtal 0.9.7
+### Bundled backend: xtal 0.9.10
 
-The desktop app embeds the node library, so these backend fixes also apply
-when synchronizing through Crystal's GUI.
+The desktop app embeds the node library, so the backend changes below also
+apply when synchronizing and mining through Crystal's GUI.
 
-- Fixes header-sync failures that could leave the app at **0 / x leaf headers**
-  and repeatedly switch between peers after mining on a divergent branch.
-- The node finds the actual shared ancestry before applying the hardened-checkpoint
-  reorg floor. A sparse locator match below a checkpoint no longer rejects a branch
-  whose real common leaf ancestor is at or above that checkpoint.
-- Full pages of shared canonical history advance discovery. Paging and retries
-  continue from the last shared block, including stems, instead of restarting.
-- Shared trailing stems are retained across pages to preserve the correct fork-work
-  and epoch context. Candidate admission still enforces checkpoint and work checks
-  before body downloads.
-- The displayed leaf-header count updates after page validation instead of
-  lagging behind the received page.
+#### Fee-based fruit selection and spend admission arbitration
+
+- Miner stem template selection drops the floating-point hybrid score for an
+  exact integer fee-bid ordering: intrinsic gas priced at the effective gas
+  price, full gas-limit prepayment required for calls and deploys, and sender
+  balances checked against outgoing XTAL including earlier picks.
+- A CAGE deposit in a floating fruit now claims its outpoint in the fruit
+  store, and admission is arbitrated in both directions: a UTXO-based leaf
+  spend is rejected while an owner-authorized deposit still holds the claim,
+  and a fruit whose claimed output is already owned by a pooled spend or
+  already consumed is refused. Each claim is revalidated against the live
+  UTXO's script rather than trusted from the fruit signature. One
+  spend-admission guard serializes competing admissions, so a race admits
+  exactly one side.
+- Leaf commit drains the committed undo set through the new conflict eviction
+  before a miner can sample that parent. Abandoned deposit transactions
+  return to the pool; genuinely consumed ones do not.
+
+#### Prepaid cross-shard gas settles from admission to expiry
+
+- Transfers now pay intrinsic gas for their payload at admission, before the
+  sender's nonce advances; calls and transfers with a gas limit below
+  intrinsic fail at the pool and the builder. Storage-deletion refunds are
+  capped on committed local work only.
+- At the first leaf of epoch E+3, undelivered messages emitted in E are
+  refunded to their origin caller on that branch.
+- A fruit whose receipts exceed its fuel budget invalidates the whole carrier
+  stem. Sponsored calls keep a zero price, cannot emit prepaid messages, and
+  must be carried by their contract's host shard.
+
+#### A transaction leaves the mempool only when a stem runs it
+
+- Transactions now stay pooled until a stem confirms them, fixing the stall
+  where a racing fruit's stem ran some of a fruit's transactions first and
+  every later transaction queued on the gap. The fruit-death path hands back
+  what an orphaned stem ran.
+
+#### Miner, chain and network performance
+
+- Miners cache parent-bound fruit samples and execute candidates in nonce
+  order, filling each type slot from executable candidates.
+- The severed-anchor sweep is bounded to live epochs.
+- Floating fruits are tracked separately from stem carrier batches, with
+  sender nonce reservations reconciled as the canonical chain connects or
+  rolls back.
+- Missing carrier fruits are recovered before switching forks; seed dedupe
+  and connection hygiene tighten peering.
 
 ### Release packaging
 
-- Desktop and frontend versions are aligned at **0.9.7**. The release builds
-  against the pinned xtal 0.9.7 backend revision containing these fixes.
-- Restart the updated app to use the corrected sync flow. Forks below a reached
-  hardened checkpoint remain rejected.
+- Desktop and frontend versions are aligned at **0.9.10**. The release builds
+  against the pinned xtal 0.9.10 backend revision containing these fixes.
+- Restart the updated app to use the corrected fee, gas and mempool behavior.
+- No new activation epoch: the settlement and selection rules take effect as
+  each node upgrades, so operators should upgrade miners and validators in a
+  coordinated manner.
 
 ---
 
