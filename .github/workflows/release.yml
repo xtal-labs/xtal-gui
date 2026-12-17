@@ -85,8 +85,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary: crystal-gui.exe
 
-          # Keep the Linux release glibc baseline aligned with the ARM64 build.
-          - platform: ubuntu-24.04
+          - platform: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             binary: crystal-gui
 
@@ -120,9 +119,9 @@ jobs:
       - name: Use the xtal 0.9.10 backend revision (CI only; local dev keeps the sibling `path = ".."`)
         shell: bash
         run: |
-          sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "0aae74912981685f7dfe46f2a04f79557cd3f56a" }#' Cargo.toml
+          sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "1a49a398de583f24107d6b4e935b7e976eecfa86" }#' Cargo.toml
           rm -f Cargo.toml.bak
-          grep -q 'rev = "0aae74912981685f7dfe46f2a04f79557cd3f56a"' Cargo.toml  # fail fast if the rewrite missed
+          grep -q 'rev = "1a49a398de583f24107d6b4e935b7e976eecfa86"' Cargo.toml  # fail fast if the rewrite missed
 
       - name: Install Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
