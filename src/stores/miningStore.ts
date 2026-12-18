@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { tauriCommand } from "@/hooks/useTauriCommand";
 import type { MiningStatus, MiningStats, MiningHistoryPoint, MinedBlock } from "@/types";
 
 // 24 hours worth of data at 500ms intervals
@@ -13,11 +14,8 @@ interface MiningState {
   threads: number;
   maxThreads: number;
 
-  // In-flight optimistic toggle guard. While a start/stop is pending, the live
-  // `stats.isRunning` flag lags the user's intent for ~500ms-1s; `pendingActive`
-  // holds the requested state so stale ticks can't flip the button back.
-  pendingActive: boolean | null;
-  pendingSince: number;
+  isToggling: boolean;
+  awaitingLiveUntil: number;
 
   // Snapshotted wallet name (locked at mining start)
   miningWalletName: string | null;
@@ -34,10 +32,8 @@ interface MiningState {
   // Actions
   setStatus: (status: MiningStatus) => void;
   setStats: (stats: MiningStats) => void;
-  setActive: (active: boolean) => void;
-  beginToggle: (target: boolean) => void;
+  toggleMining: (walletName: string | null) => Promise<void>;
   setThreads: (threads: number) => void;
-  setMiningWalletName: (name: string | null) => void;
   addMinedBlock: (block: MinedBlock) => void;
   setMinedBlocks: (blocks: MinedBlock[]) => void;
   reset: () => void;
@@ -57,50 +53,31 @@ const initialState = {
   isActive: false,
   threads: 1,
   maxThreads: navigator.hardwareConcurrency || 4,
-  pendingActive: null as boolean | null,
-  pendingSince: 0,
+  isToggling: false,
+  awaitingLiveUntil: 0,
   miningWalletName: null as string | null,
   stats: initialStats,
   hashRateHistory: [],
   minedBlocks: [] as MinedBlock[],
 };
 
-// Failsafe: if the backend never confirms a requested toggle within this window,
-// stop suppressing live updates so a genuinely stopped/started miner can't get
-// stuck showing the opposite state.
-const GUARD_MS = 6000;
+// Allow a few 500ms broadcasts for queued pre-command frames to drain.
+// The first matching live frame releases the guard early.
+const LIVE_GRACE_MS = 2000;
 
-/**
- * Resolve the next `isActive` from an incoming live flag, honoring an in-flight
- * optimistic toggle. When a toggle is pending we only accept the live value once
- * it confirms the request (or the guard expires); a contradicting value is treated
- * as a stale snapshot and ignored. Returns the active flag plus the (possibly
- * cleared) guard fields.
- */
-function reconcileActive(
-  state: { isActive: boolean; pendingActive: boolean | null; pendingSince: number },
-  incoming: boolean,
-): { isActive: boolean; pendingActive: boolean | null; pendingSince: number } {
-  if (state.pendingActive === null) {
-    return { isActive: incoming, pendingActive: null, pendingSince: 0 };
-  }
-  if (incoming === state.pendingActive || Date.now() - state.pendingSince >= GUARD_MS) {
-    return { isActive: incoming, pendingActive: null, pendingSince: 0 };
-  }
-  return {
-    isActive: state.isActive,
-    pendingActive: state.pendingActive,
-    pendingSince: state.pendingSince,
-  };
+function ignoreSnapshot(state: MiningState, running: boolean): boolean {
+  return state.isToggling || typeof running !== "boolean" ||
+    (running !== state.isActive && Date.now() < state.awaitingLiveUntil);
 }
 
-/**
- * Field-wise equality for mining stats. The backend re-broadcasts the full
- * stats object every 500ms (poll-driven, not change-driven), so most ticks
- * carry identical values — especially while stopped. Comparing here lets us
- * skip no-op store updates and avoid re-rendering the Mining panel twice a
- * second when nothing has actually changed.
- */
+// Session counters reset on start. Keep the final counts and chart on stop.
+function sessionStats(stats: MiningStats, running: boolean): MiningStats {
+  if (running === stats.isRunning) return stats;
+  return running
+    ? { ...initialStats, isRunning: true }
+    : { ...stats, isRunning: false, hashRate: 0, hashRateMH: 0 };
+}
+
 function miningStatsEqual(a: MiningStats, b: MiningStats): boolean {
   return (
     a.isRunning === b.isRunning &&
@@ -115,66 +92,71 @@ function miningStatsEqual(a: MiningStats, b: MiningStats): boolean {
   );
 }
 
-export const useMiningStore = create<MiningState>((set) => ({
+export const useMiningStore = create<MiningState>((set, get) => ({
   ...initialState,
 
-  setStatus: (status) =>
+  toggleMining: async (walletName) => {
+    const { isActive, isToggling, threads } = get();
+    if (isToggling) return;
+
+    // A stop may wait for the worker to join. Keep the last confirmed UI
+    // (including its wallet) until the command succeeds, even across tab changes.
+    set({ isToggling: true });
+    try {
+      if (isActive) await tauriCommand("stop_mining");
+      else await tauriCommand("start_mining", { threads });
+    } catch (error) {
+      set({ isToggling: false });
+      throw error;
+    }
+
     set((state) => ({
-      ...reconcileActive(state, status.isActive),
-      threads: status.threads,
-      maxThreads: status.maxThreads,
-      miningWalletName: status.walletName,
-    })),
+      isToggling: false,
+      isActive: !isActive,
+      miningWalletName: isActive ? null : walletName,
+      stats: sessionStats(state.stats, !isActive),
+      awaitingLiveUntil: Date.now() + LIVE_GRACE_MS,
+    }));
+  },
 
-  setStats: (stats) =>
+  setStatus: (status) =>
     set((state) => {
-      // Skip no-op updates: the backend re-sends identical stats every 500ms.
-      // Returning the *same* state reference makes Zustand's Object.is check
-      // short-circuit and notify no listeners — important because Mining and
-      // Dashboard subscribe to the whole store (no selector), so any new top-level
-      // state object would re-render them. This kills the idle 500ms render churn.
-      if (miningStatsEqual(state.stats, stats)) {
-        return state;
-      }
-
-      // Honor an in-flight optimistic toggle: a stale `isRunning` that contradicts
-      // the just-requested state is ignored until the backend confirms it.
-      const active = reconcileActive(state, stats.isRunning);
-
-      // Only add history points when actively mining with non-zero hashrate
-      if (stats.isRunning && stats.hashRate > 0) {
-        const newPoint: MiningHistoryPoint = {
-          timestamp: Date.now(),
-          hashRate: stats.hashRate,
-        };
-        return {
-          stats,
-          ...active,
-          hashRateHistory: [...state.hashRateHistory, newPoint].slice(-MAX_HISTORY_POINTS),
-        };
-      }
-
-      // When not mining, just update stats (don't add to history). Clear the
-      // snapshotted wallet name only once we actually consider mining inactive.
+      if (ignoreSnapshot(state, status.isActive)) return state;
       return {
-        stats,
-        ...active,
-        ...(active.isActive ? {} : { miningWalletName: null }),
+        isActive: status.isActive,
+        stats: sessionStats(state.stats, status.isActive),
+        threads: status.threads,
+        maxThreads: status.maxThreads,
+        miningWalletName: status.isActive ? status.walletName : null,
       };
     }),
 
-  // Force-resolve the active flag and cancel any pending optimistic toggle.
-  // Used by the error path to revert an optimistic flip back to reality.
-  setActive: (active) => set({ isActive: active, pendingActive: null, pendingSince: 0 }),
+  setStats: (incoming) =>
+    set((state) => {
+      const isActive = incoming.isRunning;
+      if (ignoreSnapshot(state, isActive)) return state;
 
-  // Optimistically flip the button to the requested state on click and arm the
-  // guard so stale live ticks can't flip it back before the backend confirms.
-  beginToggle: (target) =>
-    set({ isActive: target, pendingActive: target, pendingSince: Date.now() }),
+      // The backend's uptime keeps ticking even when stopped. Don't wake
+      // the idle panel or display a stale rate from the previous session.
+      const stats = isActive ? incoming : {
+        ...incoming, hashRate: 0, hashRateMH: 0, uptime: state.stats.uptime,
+      };
+      if (miningStatsEqual(state.stats, stats)) {
+        return state.awaitingLiveUntil ? { awaitingLiveUntil: 0 } : state;
+      }
+
+      const update = { stats, isActive, awaitingLiveUntil: 0 };
+      if (!isActive) return { ...update, miningWalletName: null };
+      if (stats.hashRate <= 0) return update;
+
+      const point = { timestamp: Date.now(), hashRate: stats.hashRate };
+      return {
+        ...update,
+        hashRateHistory: [...state.hashRateHistory, point].slice(-MAX_HISTORY_POINTS),
+      };
+    }),
 
   setThreads: (threads) => set({ threads }),
-
-  setMiningWalletName: (name) => set({ miningWalletName: name }),
 
   addMinedBlock: (block) =>
     set((state) => ({

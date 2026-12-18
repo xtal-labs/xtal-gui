@@ -34,7 +34,7 @@ import { TourButton } from "@/components/Tour";
 import { useMiningStore, useUiStore, useWalletStore } from "@/stores";
 import { tauriCommand, tauriCommandSafe } from "@/hooks";
 import { formatHashRateMH, formatDuration, formatTimeAgo, cn } from "@/lib/utils";
-import type { MinedBlock, MiningStatus, MiningStats } from "@/types";
+import type { MinedBlock, MiningStatus } from "@/types";
 
 // Time window options for hash rate chart
 type TimeWindow = "5m" | "30m" | "1hr" | "4hr" | "24hr";
@@ -61,21 +61,36 @@ export default function Mining() {
     miningWalletName,
     setThreads,
     setStatus,
-    setStats,
-    setActive,
-    beginToggle,
-    setMiningWalletName,
+    isToggling,
+    toggleMining,
     setMinedBlocks,
   } = useMiningStore();
-  const { addToast, setActiveTab } = useUiStore();
-  const { isLoaded: walletLoaded, walletName, availableWallets, setLoaded } = useWalletStore();
+  const addToast = useUiStore((s) => s.addToast);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const walletLoaded = useWalletStore((s) => s.isLoaded);
+  const walletName = useWalletStore((s) => s.walletName);
+  const availableWallets = useWalletStore((s) => s.availableWallets);
+  const setLoaded = useWalletStore((s) => s.setLoaded);
   const canStartMining = walletLoaded && Boolean(walletName);
 
-  const [isStarting, setIsStarting] = useState(false);
+  const controlsLocked = isActive || isToggling;
   const [timeWindow, setTimeWindow] = useState<TimeWindow>("5m");
+  const [showProgress, setShowProgress] = useState(false);
 
-  // Fetch mining status and stats on mount to get maxThreads and initial statistics from the backend
+  // Most commands finish within a frame. Only replace the label for slow ones.
   useEffect(() => {
+    if (!isToggling) {
+      setShowProgress(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowProgress(true), 250);
+    return () => clearTimeout(timer);
+  }, [isToggling]);
+
+  // Refresh thread limits and the actual reward wallet on entry and after
+  // commands. Only WebSocket mining_stats has the live MiningStats shape.
+  useEffect(() => {
+    if (isToggling) return;
     let cancelled = false;
 
     tauriCommandSafe<MiningStatus>("get_mining_status").then(([status, error]) => {
@@ -84,16 +99,10 @@ export default function Mining() {
       else console.warn("[Mining] Failed to load mining status:", error);
     });
 
-    tauriCommandSafe<MiningStats | null>("get_mining_stats").then(([stats, error]) => {
-      if (cancelled) return;
-      if (stats) setStats(stats);
-      else if (error) console.warn("[Mining] Failed to load mining stats:", error);
-    });
-
     return () => {
       cancelled = true;
     };
-  }, [setStatus, setStats]);
+  }, [setStatus, isToggling]);
 
   // Load historical mined blocks from wallet database
   useEffect(() => {
@@ -147,31 +156,9 @@ export default function Mining() {
       return;
     }
 
-    setIsStarting(true);
-    // Optimistically flip the button to the requested state and arm the guard so the
-    // lagging live `stats.isRunning` can't flicker it back before the backend confirms.
-    beginToggle(!isActive);
     try {
-      if (isActive) {
-        await tauriCommand("stop_mining");
-        setMiningWalletName(null);
-      } else {
-        // Snapshot the wallet name at mining start
-        setMiningWalletName(walletName);
-        await tauriCommand("start_mining", { threads });
-      }
-      // Immediately fetch status and stats for responsive UI (don't rely solely on events).
-      // These refresh the numbers; the guard keeps a stale snapshot from flipping the button.
-      const [status, stats] = await Promise.all([
-        tauriCommand<MiningStatus>("get_mining_status"),
-        tauriCommand<MiningStats | null>("get_mining_stats"),
-      ]);
-
-      if (status) setStatus(status);
-      if (stats) setStats(stats);
+      await toggleMining(walletName);
     } catch (err) {
-      // Revert the optimistic flip back to the pre-click state and drop the guard.
-      setActive(isActive);
       const errorMessage = err instanceof Error ? err.message : String(err);
       console.error("Failed to toggle mining:", err);
       addToast({
@@ -180,8 +167,6 @@ export default function Mining() {
         message: errorMessage,
         duration: 8000,
       });
-    } finally {
-      setIsStarting(false);
     }
   };
 
@@ -337,21 +322,21 @@ export default function Mining() {
               data-tour="mining-toggle"
               size="xl"
               variant={isActive ? "destructive" : "success"}
-              className="w-full"
+              className={cn("w-full transition-colors", isToggling && "disabled:opacity-100")}
               onClick={handleToggleMining}
-              isLoading={isStarting}
-              disabled={!isActive && !canStartMining}
+              aria-busy={isToggling}
+              disabled={isToggling || (!isActive && !canStartMining)}
               aria-describedby={!isActive && !canStartMining ? "mining-wallet-required" : undefined}
             >
               {isActive ? (
                 <>
                   <Square className="h-5 w-5" />
-                  Stop Mining
+                  {isToggling && showProgress ? "Stopping…" : "Stop Mining"}
                 </>
               ) : (
                 <>
                   <Play className="h-5 w-5" />
-                  Start Mining
+                  {isToggling && showProgress ? "Starting…" : "Start Mining"}
                 </>
               )}
             </Button>
@@ -376,7 +361,7 @@ export default function Mining() {
                   onPointerDown={() => startRepeat(-1)}
                   onPointerUp={clearRepeat}
                   onPointerLeave={clearRepeat}
-                  disabled={threads <= 1 || isActive}
+                  disabled={threads <= 1 || controlsLocked}
                 >
                   -
                 </Button>
@@ -390,7 +375,7 @@ export default function Mining() {
                   onPointerDown={() => startRepeat(1)}
                   onPointerUp={clearRepeat}
                   onPointerLeave={clearRepeat}
-                  disabled={threads >= maxThreads || isActive}
+                  disabled={threads >= maxThreads || controlsLocked}
                 >
                   +
                 </Button>
@@ -405,20 +390,20 @@ export default function Mining() {
               <label className="text-sm font-medium">Mining Wallet</label>
               {isActive && miningWalletName ? (
                 // When mining is active, show the locked-in wallet (read-only)
-                <div className="chamfered-sm-border-wrap">
-                  <div className="chamfered-sm flex items-center gap-2 px-3 py-2 bg-muted/30">
+                <div className="chamfered-sm-border-wrap h-10">
+                  <div className="chamfered-sm flex h-full items-center gap-2 px-3 bg-muted/30">
                     <Wallet className="h-4 w-4 text-primary" />
-                    <span className="font-heading">{miningWalletName}</span>
+                    <span className="truncate font-heading">{miningWalletName}</span>
                     <Badge variant="secondary" className="ml-auto text-xs">Locked</Badge>
                   </div>
                 </div>
               ) : walletLoaded && walletName ? (
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild disabled={isActive}>
+                  <DropdownMenuTrigger asChild disabled={controlsLocked}>
                     <Button
                       variant="outline"
                       className="w-full justify-between"
-                      disabled={isActive}
+                      disabled={controlsLocked}
                     >
                       <span className="flex items-center gap-2">
                         <Wallet className="h-4 w-4" />
@@ -444,11 +429,11 @@ export default function Mining() {
                 </DropdownMenu>
               ) : availableWallets.length > 0 ? (
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild disabled={isActive}>
+                  <DropdownMenuTrigger asChild disabled={controlsLocked}>
                     <Button
                       variant="outline"
                       className="w-full justify-between"
-                      disabled={isActive}
+                      disabled={controlsLocked}
                     >
                       <span className="flex items-center gap-2 text-foreground-muted">
                         <Wallet className="h-4 w-4" />
@@ -620,43 +605,41 @@ export default function Mining() {
         </Card>
       </div>
 
-      {/* Mining Session Info */}
-      {isActive && (
-        <Card variant="crystalline">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base font-heading tracking-wide flex items-center gap-2">
-              <div className="icon-hex icon-hex-sm bg-primary/20">
-                <Zap className="h-3.5 w-3.5 text-primary" />
-              </div>
-              CURRENT SESSION
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
-              <div>
-                <p className="text-foreground-muted font-heading tracking-wide text-xs">UPTIME</p>
-                <p className="font-heading font-medium">{formatDuration(stats.uptime)}</p>
-              </div>
-              <div>
-                <p className="text-foreground-muted font-heading tracking-wide text-xs">ACTIVE THREADS</p>
-                <p className="font-heading font-medium">{threads}</p>
-              </div>
-              <div>
-                <p className="text-foreground-muted font-heading tracking-wide text-xs">TOTAL BLOCKS</p>
-                <p className="font-heading font-medium">{stats.stemsFound + stats.leavesFound}</p>
-              </div>
-              <div>
-                <p className="text-foreground-muted font-heading tracking-wide text-xs">EFFICIENCY</p>
-                <p className="font-heading font-medium">
-                  {stats.staleBlocks > 0
-                    ? `${(((stats.stemsFound + stats.leavesFound) / (stats.stemsFound + stats.leavesFound + stats.staleBlocks)) * 100).toFixed(1)}%`
-                    : "100%"}
-                </p>
-              </div>
+      {/* Keep the session row mounted so stopping never clamps the scroll position. */}
+      <Card variant="crystalline">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base font-heading tracking-wide flex items-center gap-2">
+            <div className="icon-hex icon-hex-sm bg-primary/20">
+              <Zap className="h-3.5 w-3.5 text-primary" />
             </div>
-          </CardContent>
-        </Card>
-      )}
+            MINING SESSION
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+            <div>
+              <p className="text-foreground-muted font-heading tracking-wide text-xs">UPTIME</p>
+              <p className="font-heading font-medium">{isActive ? formatDuration(stats.uptime) : "—"}</p>
+            </div>
+            <div>
+              <p className="text-foreground-muted font-heading tracking-wide text-xs">ACTIVE THREADS</p>
+              <p className="font-heading font-medium">{isActive ? threads : "—"}</p>
+            </div>
+            <div>
+              <p className="text-foreground-muted font-heading tracking-wide text-xs">TOTAL BLOCKS</p>
+              <p className="font-heading font-medium">{isActive ? stats.stemsFound + stats.leavesFound : "—"}</p>
+            </div>
+            <div>
+              <p className="text-foreground-muted font-heading tracking-wide text-xs">EFFICIENCY</p>
+              <p className="font-heading font-medium">
+                {!isActive ? "—" : stats.staleBlocks > 0
+                  ? `${(((stats.stemsFound + stats.leavesFound) / (stats.stemsFound + stats.leavesFound + stats.staleBlocks)) * 100).toFixed(1)}%`
+                  : "100%"}
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* Mined Blocks History */}
       <Card data-tour="mining-blocks" variant="crystalline">
