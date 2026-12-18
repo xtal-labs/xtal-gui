@@ -60,6 +60,7 @@ use tokio::sync::broadcast;
 
 use xtal::address_format::parse_address_input;
 use xtal::blockchain::events::BlockchainEvent;
+use xtal::blockchain::Block;
 use xtal::crypto::hash_public_key;
 use xtal::node::services::Services;
 use xtal::script::extract_pkh_from_script;
@@ -81,6 +82,7 @@ pub enum GuiEvent {
         depth: usize,
         removed_count: usize,
         added_count: usize,
+        removed_utxo_txids: Vec<String>,
     },
 
     /// Wallet loaded
@@ -173,6 +175,24 @@ pub async fn run_event_broadcaster(
     debug!("Event broadcaster stopped");
 }
 
+/// Only direct leaf transactions belong to UTXO history. A transaction
+/// mined again on the new branch must stay in the list.
+pub(crate) fn removed_utxo_txids(removed: &[Arc<Block>], added: &[Arc<Block>]) -> Vec<String> {
+    fn leaf_txids(blocks: &[Arc<Block>]) -> impl Iterator<Item = [u8; 32]> + '_ {
+        blocks
+            .iter()
+            .filter(|block| block.is_leaf())
+            .flat_map(|block| &block.transactions)
+            .filter_map(|tx| tx.id().ok())
+    }
+
+    let mut disconnected: HashSet<_> = leaf_txids(removed).collect();
+    for txid in leaf_txids(added) {
+        disconnected.remove(&txid);
+    }
+    disconnected.into_iter().map(hex::encode).collect()
+}
+
 /// Handle blockchain events for user-facing notifications.
 ///
 /// - ChainReorg: Notify user of chain reorganization
@@ -201,6 +221,7 @@ fn handle_blockchain_event(app: &AppHandle, event: BlockchainEvent) {
                 depth,
                 removed_count: removed_blocks.len(),
                 added_count: added_blocks.len(),
+                removed_utxo_txids: removed_utxo_txids(&removed_blocks, &added_blocks),
             };
 
             diag_log_event_rate("ChainReorg");

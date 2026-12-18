@@ -30,6 +30,7 @@ export interface ChainReorgEvent
       depth: number;
       removedCount: number;
       addedCount: number;
+      removedUtxoTxids: string[];
     }
   > {}
 

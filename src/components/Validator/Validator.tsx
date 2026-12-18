@@ -48,11 +48,11 @@ import {
 } from "./ValidatorModals";
 import { useValidatorStore, useUiStore, useGatewayStore } from "@/stores";
 import { refreshValidatorBalance } from "@/stores/walletSession";
+import { loadTransactionPage } from "@/stores/transactionHistory";
 import { tauriCommand, useTauriCommand } from "@/hooks";
 import { cn, formatXtalExact, formatTimeAgo, parseXtalToShards, copyToClipboard, toShards, addShards } from "@/lib/utils";
 import { getFruitColor } from "@/lib/fruitColors";
 import { canonicalContractAddress, normalizeContractAddress, sponsorLabel } from "@/lib/sponsorship";
-import { PAGE_SIZE, getPageOffset, normalizePage } from "@/lib/pagination";
 import type {
   FruitSpec,
   FruitDetail,
@@ -65,7 +65,6 @@ import type {
   CageConfig,
   ContractInfo,
   FruitProductionStats,
-  TransactionHistoryResponse,
 } from "@/types";
 
 interface FeeEstimate {
@@ -385,7 +384,6 @@ export default function Validator() {
   const fruitDifficultyHistory = useValidatorStore((state) => state.fruitDifficultyHistory);
   const transactions = useValidatorStore((state) => state.transactions);
   const transactionPagination = useValidatorStore((state) => state.transactionPagination);
-  const setTransactionPage = useValidatorStore((state) => state.setTransactionPage);
   const setPageLoading = useValidatorStore((state) => state.setPageLoading);
   const setLoaded = useValidatorStore((state) => state.setLoaded);
   const setRunning = useValidatorStore((state) => state.setRunning);
@@ -778,34 +776,17 @@ export default function Validator() {
 
   // Load one page of validator transaction history into the store.
   // Throws on failure so callers can decide how loudly to report it.
-  const loadTransactionPage = useCallback(
+  const loadValidatorPage = useCallback(
     async (page?: number) => {
       if (!address) return;
-      const requestedPage = normalizePage(page ?? transactionPageRef.current);
-      const response = await tauriCommand<TransactionHistoryResponse>("get_transaction_history", {
-        limit: PAGE_SIZE,
-        offset: getPageOffset(requestedPage),
-        address,
-      });
-
-      // History can shrink under us (e.g. a reorg drops confirmed txs). If the
-      // requested page no longer exists, fall back to the last valid page.
-      const totalPages = Math.max(1, Math.ceil(response.totalCount / PAGE_SIZE));
-      if (requestedPage > totalPages) {
-        const clamped = await tauriCommand<TransactionHistoryResponse>("get_transaction_history", {
-          limit: PAGE_SIZE,
-          offset: getPageOffset(totalPages),
-          address,
-        });
-        transactionPageRef.current = totalPages;
-        setTransactionPage(totalPages, clamped.transactions, clamped.totalCount);
-        return;
-      }
-
-      transactionPageRef.current = requestedPage;
-      setTransactionPage(requestedPage, response.transactions, response.totalCount);
+      const loadedPage = await loadTransactionPage(
+        "validator",
+        page ?? transactionPageRef.current,
+        { address }
+      );
+      if (loadedPage !== undefined) transactionPageRef.current = loadedPage;
     },
-    [address, setTransactionPage]
+    [address]
   );
 
   // Background refresh (mount, new blocks, fruit events) — stays quiet on failure,
@@ -813,13 +794,13 @@ export default function Validator() {
   const fetchTransactions = useCallback(
     async (page?: number) => {
       try {
-        await loadTransactionPage(page);
+        await loadValidatorPage(page);
       } catch (err) {
         console.error("Failed to fetch transactions:", err);
         setPageLoading(false);
       }
     },
-    [loadTransactionPage, setPageLoading]
+    [loadValidatorPage, setPageLoading]
   );
 
   // User-driven page change from the transaction list pager — reports failures.
@@ -827,7 +808,7 @@ export default function Validator() {
     async (page: number) => {
       setPageLoading(true);
       try {
-        await loadTransactionPage(page);
+        await loadValidatorPage(page);
       } catch (err) {
         console.error("Failed to load transactions:", err);
         const message = err instanceof Error ? err.message : String(err);
@@ -840,7 +821,7 @@ export default function Validator() {
         setPageLoading(false);
       }
     },
-    [addToast, loadTransactionPage, setPageLoading]
+    [addToast, loadValidatorPage, setPageLoading]
   );
 
   // Fetch personalized fruit production stats (with validator-specific effective difficulty)

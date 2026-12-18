@@ -43,6 +43,7 @@ import { TourButton } from "@/components/Tour";
 import { walletChapter } from "@/components/Tour/chapters/wallet";
 import { useWalletStore, useUiStore, useTourStore } from "@/stores";
 import { restoreLoadedWallet } from "@/stores/walletSession";
+import { loadTransactionPage } from "@/stores/transactionHistory";
 import { tauriCommand } from "@/hooks";
 
 import { cn, toShards, addShards } from "@/lib/utils";
@@ -111,15 +112,10 @@ function isUtxoTransactionFilter(value: string): value is UtxoTransactionFilter 
   return UTXO_TRANSACTION_FILTERS.some((option) => option.value === value);
 }
 
-function transactionHistoryParams(
-  page: number,
-  filter: UtxoTransactionFilter
-): Record<string, unknown> {
+function transactionHistoryFilters(filter: UtxoTransactionFilter) {
   // Read at call time so a refresh always follows the current selection.
   const address = useWalletStore.getState().selectedAddress;
   return {
-    limit: PAGE_SIZE,
-    offset: getPageOffset(page),
     ...(filter === "all" ? {} : { txTypeFilter: filter }),
     ...(address ? { address } : {}),
   };
@@ -363,27 +359,14 @@ export default function Wallet() {
       setIsLoading(true);
       setError(null);
       try {
-        const [balanceResult, addressesResult, txResult] = await Promise.all([
+        const [balanceResult, addressesResult] = await Promise.all([
           tauriCommand<WalletBalance>("get_wallet_balance"),
           tauriCommand<Address[]>("get_addresses", { limit: 20 }),
-          tauriCommand<TransactionHistoryResponse>(
-            "get_transaction_history",
-            transactionHistoryParams(requestedPage, requestedFilter)
-          ),
+          loadTransactionPage("wallet", requestedPage, transactionHistoryFilters(requestedFilter)),
         ]);
 
-        const totalPages = Math.max(1, Math.ceil(txResult.totalCount / PAGE_SIZE));
         setBalance(balanceResult);
         setAddresses(addressesResult);
-        if (requestedPage > totalPages) {
-          const clampedResult = await tauriCommand<TransactionHistoryResponse>(
-            "get_transaction_history",
-            transactionHistoryParams(totalPages, requestedFilter)
-          );
-          setTransactionPage(totalPages, clampedResult.transactions, clampedResult.totalCount);
-        } else {
-          setTransactionPage(requestedPage, txResult.transactions, txResult.totalCount);
-        }
 
         // Also refresh VM data if on VM tab
         if (activeSubTabRef.current === "vm") {
@@ -407,7 +390,6 @@ export default function Wallet() {
       refreshVmData,
       setAddresses,
       setBalance,
-      setTransactionPage,
     ]
   );
 
@@ -458,11 +440,11 @@ export default function Wallet() {
     transactionPageRef.current = requestedPage;
     setPageLoading(true);
     try {
-      const result = await tauriCommand<TransactionHistoryResponse>(
-        "get_transaction_history",
-        transactionHistoryParams(requestedPage, utxoTransactionFilterRef.current)
+      await loadTransactionPage(
+        "wallet",
+        requestedPage,
+        transactionHistoryFilters(utxoTransactionFilterRef.current)
       );
-      setTransactionPage(requestedPage, result.transactions, result.totalCount);
     } catch (err) {
       console.error("Failed to load transactions:", err);
       const message = err instanceof Error ? err.message : String(err);

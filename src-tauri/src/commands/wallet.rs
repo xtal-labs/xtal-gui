@@ -21,13 +21,14 @@ use xtal::fruit::core::FruitTx;
 
 use xtal::address::encode_sh;
 use xtal::address_format::{format_contract_address, format_utxo_address, parse_address_input};
+use xtal::blockchain::Block;
 use xtal::consensus::validation::COINBASE_MATURITY;
 use xtal::crypto::hash_public_key;
 use xtal::gas::TX_BASE_GAS;
 use xtal::interfaces::ChainDataProvider;
 use xtal::interfaces::UtxoData;
 use xtal::script::{
-    extract_pkh_from_script, multisig_script_pubkey, p2sh_script_hash,
+    extract_address_from_script, extract_pkh_from_script, multisig_script_pubkey, p2sh_script_hash,
     parse_stake_or_unstake_script, TimeLock, MAX_MULTISIG_KEYS,
 };
 use xtal::storage::types::UtxoEntry;
@@ -217,24 +218,6 @@ pub struct TransactionSummary {
     pub execution_status: Option<String>,
     /// Maturity status for coinbase/withdrawal transactions
     pub maturity_status: Option<MaturityStatus>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingOutgoingResolution {
-    Pending,
-    Confirmed { leaf_height: u64 },
-}
-
-/// A persisted outgoing transaction remains pending until the finalized chain proves otherwise.
-///
-/// In particular, absence from the local mempool is not a terminal state: the process may have
-/// restarted, the transaction may still be propagating through peers, or it may temporarily live
-/// outside this node's view. History reads must not delete the wallet's durable record.
-fn resolve_pending_outgoing(confirmed_leaf_height: Option<u64>) -> PendingOutgoingResolution {
-    match confirmed_leaf_height {
-        Some(leaf_height) => PendingOutgoingResolution::Confirmed { leaf_height },
-        None => PendingOutgoingResolution::Pending,
-    }
 }
 
 fn tx_type_has_maturity(tx_type: &str) -> bool {
@@ -2446,45 +2429,22 @@ pub async fn send_transaction(
     })
 }
 
-fn transaction_record_is_incoming_for_pkhs(
-    record: &TransactionRecord,
-    wallet_pkhs: &HashSet<[u8; 20]>,
-) -> bool {
-    if record.raw_tx.is_empty() {
-        return true;
-    }
-
-    Transaction::decode(&mut record.raw_tx.as_slice())
-        .map(|tx| {
-            transaction_record_net_amount_for_pkhs(record, &tx, wallet_pkhs)
-                .map(|net| net > 0)
-                .unwrap_or_else(|| transaction_outputs_to_pkhs(&tx, wallet_pkhs))
-        })
-        .unwrap_or(true)
-}
-
-fn transaction_record_net_amount_for_pkhs(
-    record: &TransactionRecord,
+fn utxo_wallet_amounts(
     tx: &Transaction,
+    input_details: Option<&str>,
     wallet_pkhs: &HashSet<[u8; 20]>,
-) -> Option<i64> {
+) -> (u64, u64) {
     let received = tx
         .utxo_outputs()
         .iter()
         .filter_map(|output| {
-            extract_pkh_from_script(&output.script_pubkey)
+            extract_address_from_script(&output.script_pubkey)
                 .filter(|pkh| wallet_pkhs.contains(pkh))
                 .map(|_| output.amount)
         })
         .fold(0u64, u64::saturating_add);
 
-    if received == 0 {
-        return Some(0);
-    }
-
-    let spent = record
-        .input_details
-        .as_deref()
+    let spent = input_details
         .and_then(InputDetail::deserialize_list)
         .map(|inputs| {
             inputs
@@ -2501,12 +2461,33 @@ fn transaction_record_net_amount_for_pkhs(
         })
         .unwrap_or(0);
 
-    Some((received as i64).saturating_sub(spent as i64))
+    (received, spent)
+}
+
+// A live output may be change, or just one of several wallet outputs.
+// Classify the entire included transaction, as wallet sync does.
+fn discovered_utxo_amount(
+    tx: &Transaction,
+    input_details: Option<&str>,
+    wallet_pkhs: &HashSet<[u8; 20]>,
+) -> Option<(TransactionType, u64)> {
+    let (received, spent) = utxo_wallet_amounts(tx, input_details, wallet_pkhs);
+    match tx {
+        Transaction::Standard(_) if spent > received => {
+            Some((TransactionType::Send, spent - received))
+        }
+        Transaction::Standard(_) => Some((TransactionType::Receive, received - spent)),
+        Transaction::Coinbase(_) => Some((TransactionType::Coinbase, received)),
+        Transaction::Stake(_) => Some((TransactionType::Stake, received)),
+        Transaction::Unstake(_) => Some((TransactionType::Unstake, received)),
+        Transaction::VmWithdrawal(_) => Some((TransactionType::VmWithdrawal, received)),
+        _ => None,
+    }
 }
 
 fn transaction_outputs_to_pkhs(tx: &Transaction, wallet_pkhs: &HashSet<[u8; 20]>) -> bool {
     tx.utxo_outputs().iter().any(|output| {
-        extract_pkh_from_script(&output.script_pubkey)
+        extract_address_from_script(&output.script_pubkey)
             .map(|pkh| wallet_pkhs.contains(&pkh))
             .unwrap_or(false)
     })
@@ -2531,6 +2512,138 @@ fn transaction_record_touches_pkhs(record: &TransactionRecord, pkhs: &HashSet<[u
     spends_from
         || Transaction::decode(&mut record.raw_tx.as_slice())
             .is_ok_and(|tx| transaction_outputs_to_pkhs(&tx, pkhs))
+}
+
+/// Evidence for a UTXO transaction on the current branch. The wallet, tx
+/// index and live outputs only suggest where to look. After a reorg the
+/// same height can contain a different transaction, or this tx can move.
+struct UtxoInclusion {
+    tx: Transaction,
+    height: u64,
+    timestamp: u64,
+    confirmations: u32,
+}
+
+fn find_utxo_inclusion(
+    txid: &[u8; 32],
+    tip: u64,
+    heights: impl IntoIterator<Item = u64>,
+    leaf_at: impl Fn(u64) -> Option<Arc<Block>>,
+) -> Option<UtxoInclusion> {
+    heights.into_iter().find_map(|height| {
+        let age = tip.checked_sub(height)?;
+        let leaf = leaf_at(height)?;
+        if !leaf.is_leaf() {
+            return None;
+        }
+        let tx = leaf
+            .transactions
+            .iter()
+            .find(|tx| tx.id().ok().as_ref() == Some(txid))?;
+        Some(UtxoInclusion {
+            tx: tx.clone(),
+            height,
+            timestamp: leaf.header.timestamp,
+            confirmations: u32::try_from(age.saturating_add(1)).unwrap_or(u32::MAX),
+        })
+    })
+}
+
+fn record_utxo_inclusion(
+    blockchain: &xtal::blockchain::Blockchain,
+    record: &TransactionRecord,
+    tip: u64,
+    live_height: Option<u64>,
+) -> Option<UtxoInclusion> {
+    // Try the saved leaf first, including for fully spent transactions on
+    // nodes without a tx index. Keep all fallbacks lazy.
+    let saved = record.height();
+    let indexed = std::iter::once_with(|| {
+        let index = blockchain.get_transaction_index(&record.txid).ok()??;
+        // Index rows may store total or leaf heights. Resolve the hash
+        // and verify the txid on the canonical branch at that leaf height.
+        blockchain.get_indexed_leaf_height(&index.block_hash).ok()?
+    });
+    let unspent = std::iter::once_with(|| {
+        // A full send may have no wallet-owned change. A recipient's live
+        // output can still locate its leaf on a node without a tx index.
+        if !record.is_outgoing() || live_height.is_some() {
+            return None;
+        }
+        let tx = Transaction::decode(&mut record.raw_tx.as_slice()).ok()?;
+        tx.utxo_outputs().iter().enumerate().find_map(|(idx, _)| {
+            blockchain
+                .get_utxo(&record.txid, idx as u16)
+                .ok()?
+                .map(|output| output.creation_height)
+        })
+    });
+    // Older wallets sometimes recorded total block height for a leaf.
+    let legacy = std::iter::once_with(|| {
+        let block = blockchain.get_block_by_height(saved?).ok()??;
+        if !block.is_leaf() {
+            return None;
+        }
+        blockchain.get_indexed_leaf_height(&block.hash()).ok()?
+    });
+    let candidates = saved
+        .into_iter()
+        .chain(live_height)
+        .chain(indexed.chain(unspent).chain(legacy).flatten());
+    find_utxo_inclusion(&record.txid, tip, candidates, |h| {
+        blockchain.get_leaf_by_height(h).ok().flatten()
+    })
+}
+
+/// A local send can outlive the in-memory mempool. A formerly confirmed
+/// transaction, however, is pending again only if the mempool took it back.
+fn utxo_record_summary(
+    record: &TransactionRecord,
+    inclusion: Option<&UtxoInclusion>,
+    in_mempool: bool,
+    wallet_pkhs: &HashSet<[u8; 20]>,
+    maturity: Option<MaturityStatus>,
+) -> Option<TransactionSummary> {
+    let outgoing = record.is_outgoing();
+    let (confirmations, timestamp, maturity_status) = match inclusion {
+        Some(included) => {
+            if !outgoing {
+                let (received, spent) =
+                    utxo_wallet_amounts(&included.tx, record.input_details.as_deref(), wallet_pkhs);
+                if received <= spent {
+                    return None;
+                }
+            }
+            let kind = record.tx_type.as_str();
+            let status = if tx_type_has_maturity(kind) {
+                let age = u64::from(included.confirmations - 1);
+                Some(maturity_status(
+                    kind,
+                    "locked",
+                    COINBASE_MATURITY.saturating_sub(age),
+                ))
+            } else {
+                maturity
+            };
+            (included.confirmations, included.timestamp, status)
+        }
+        None if outgoing && (record.is_pending() || in_mempool) => {
+            (0, record.created_at as u64, None)
+        }
+        // Live pending receives are collected from the mempool below.
+        None => return None,
+    };
+    let amount = record.amount as i64;
+    Some(TransactionSummary {
+        txid: hex::encode(record.txid),
+        amount: (if outgoing { -amount } else { amount }).into(),
+        fee: record.fee.unwrap_or(0).into(),
+        confirmations,
+        timestamp,
+        tx_type: record.tx_type.as_str().to_string(),
+        execution_status: record.execution_status.map(|s| s.as_str().to_string()),
+        maturity_status,
+    })
 }
 
 /// Get transaction history including confirmed transactions from blockchain
@@ -2610,319 +2723,88 @@ pub async fn get_transaction_history(
             || transaction_record_touches_pkhs(record, &wallet_pkhs)
     };
 
-    // Query wallet database for outgoing transactions (works for both validator and normal wallet)
-    // This must happen before building the address set since both contexts share the same DB
-    if let (Some(db), Some(wallet_id)) = (wallet_db_ref.as_ref(), query_wallet_id.clone()) {
-        log::debug!("Querying wallet database for outgoing transactions");
-        let queries = WalletQueries::new(db.connection()).for_wallet(&wallet_id);
+    // One live-output scan supplies height hints, maturity and newly
+    // discovered payments. Spent transactions still resolve from the leaf.
+    struct CollectedUtxoTx {
+        creation_height: u64,
+        maturity_status: Option<MaturityStatus>,
+    }
+    let mut collected_utxos = HashMap::new();
+    if let Ok(outputs) = blockchain.get_utxos_for_addresses(&wallet_pkhs) {
+        for utxo in outputs.into_values().flatten() {
+            let entry = collected_utxos
+                .entry(utxo.outpoint.0)
+                .or_insert(CollectedUtxoTx {
+                    creation_height: utxo.creation_height,
+                    maturity_status: None,
+                });
+            entry.maturity_status = combine_maturity_status(
+                entry.maturity_status.take(),
+                maturity_status_for_utxo(&utxo, current_leaf_height),
+            );
+        }
+    }
 
-        // Get pending outgoing transactions (sends, stakes, unstakes)
-        match queries.list_pending_outgoing() {
-            Ok(pending) => {
-                log::debug!("Found {} pending outgoing transactions", pending.len());
-                for ptx in pending
-                    .into_iter()
-                    .filter(|ptx| outgoing_touches_address(ptx))
+    if let (Some(db), Some(wallet_id)) = (wallet_db_ref.as_ref(), query_wallet_id.as_ref()) {
+        let queries = WalletQueries::new(db.connection()).for_wallet(wallet_id);
+
+        // Treat all leaf transactions alike, including outgoing rows. A GUI
+        // refresh can race rollback, and an unloaded wallet can miss it.
+        // Stem transactions use their receipts in the VM history path below.
+        for result in [
+            queries.list_all_confirmed(),
+            queries.list_pending_outgoing(),
+            queries.list_pending_incoming(),
+        ] {
+            let records = match result {
+                Ok(records) => records,
+                Err(e) => {
+                    log::warn!("Failed to query wallet history: {}", e);
+                    continue;
+                }
+            };
+            for record in records {
+                if TransactionType::STEM_CONFIRMED.contains(&record.tx_type)
+                    || seen_txids.contains(&record.txid)
+                    || (record.is_outgoing() && !outgoing_touches_address(&record))
                 {
-                    let in_mempool = mempool.get_transaction_by_hash(&ptx.txid).is_some();
+                    continue;
+                }
 
-                    // An in-memory mempool starts empty after a process restart, so its absence
-                    // cannot prove that a persisted transaction was dropped. Only look for
-                    // finalized-chain evidence here; without it the durable row stays pending.
-                    let confirmed_leaf_height = if in_mempool {
-                        None
-                    } else {
-                        let mut confirmed_leaf_height: Option<u64> = None;
-
-                        if let Ok(tx) = Transaction::decode(&mut ptx.raw_tx.as_slice()) {
-                            // Try to find any output of this tx in the UTXO set
-                            for (idx, _) in tx.utxo_outputs().iter().enumerate() {
-                                if let Ok(Some(utxo)) = blockchain.get_utxo(&ptx.txid, idx as u16) {
-                                    confirmed_leaf_height = Some(utxo.creation_height);
-                                    break;
-                                }
-                            }
-
-                            // Fallback: if outputs already spent, check if inputs were consumed
-                            if confirmed_leaf_height.is_none() {
-                                if let Some(inputs) = tx.utxo_inputs() {
-                                    for input in inputs {
-                                        if input.tx_id != [0u8; 32] {
-                                            if let Ok(None) = blockchain
-                                                .get_utxo(&input.tx_id, input.output_index)
-                                            {
-                                                // Input consumed → tx confirmed at unknown height
-                                                confirmed_leaf_height = Some(current_leaf_height);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        confirmed_leaf_height
-                    };
-
-                    match resolve_pending_outgoing(confirmed_leaf_height) {
-                        PendingOutgoingResolution::Pending => {
-                            seen_txids.insert(ptx.txid);
-                            transactions.push(TransactionSummary {
-                                txid: hex::encode(ptx.txid),
-                                amount: (-(ptx.amount as i64)).into(),
-                                fee: ptx.fee.unwrap_or(0).into(),
-                                confirmations: 0,
-                                timestamp: ptx.created_at as u64,
-                                tx_type: ptx.tx_type.as_str().to_string(),
-                                execution_status: lookup_any_receipt(
-                                    blockchain.as_ref(),
-                                    &ptx.txid,
-                                )
-                                .map(|receipt| execution_status_label(&receipt.status))
-                                .or_else(|| {
-                                    ptx.execution_status
-                                        .map(|status| status.as_str().to_string())
-                                }),
-                                maturity_status: None,
-                            });
-
-                            if !in_mempool {
-                                log::debug!(
-                                    "Retaining pending tx {} (not currently in local mempool)",
-                                    hex::encode(ptx.txid)
-                                );
-                            }
-                        }
-                        PendingOutgoingResolution::Confirmed { leaf_height } => {
-                            let fallback_ts = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let block_ts =
-                                get_block_timestamp(blockchain, &ptx.txid, None, fallback_ts);
-                            let confirmation = Some((block_ts as i64, leaf_height));
-                            let _ = queries.set_transaction_confirmed(&ptx.txid, confirmation);
-
-                            let confirmations =
-                                current_leaf_height.saturating_sub(leaf_height) as u32 + 1;
-
-                            seen_txids.insert(ptx.txid);
-                            transactions.push(TransactionSummary {
-                                txid: hex::encode(ptx.txid),
-                                amount: (-(ptx.amount as i64)).into(),
-                                fee: ptx.fee.unwrap_or(0).into(),
-                                confirmations,
-                                timestamp: block_ts,
-                                tx_type: ptx.tx_type.as_str().to_string(),
-                                execution_status: ptx
-                                    .execution_status
-                                    .map(|status| status.as_str().to_string()),
-                                maturity_status: maturity_status_for_txid(
-                                    blockchain.as_ref(),
-                                    &ptx.txid,
-                                    current_leaf_height,
-                                    Some(&wallet_pkhs),
-                                ),
-                            });
-
-                            log::info!(
-                                "Updated tx {} to confirmed at leaf height {}",
-                                hex::encode(ptx.txid),
-                                leaf_height
+                let live = collected_utxos.get(&record.txid);
+                let inclusion = record_utxo_inclusion(
+                    blockchain,
+                    &record,
+                    current_leaf_height,
+                    live.map(|entry| entry.creation_height),
+                );
+                let in_mempool =
+                    inclusion.is_none() && mempool.get_transaction_by_hash(&record.txid).is_some();
+                if let Some(included) = &inclusion {
+                    // A consumed input might belong to a competing spend. Only
+                    // promote a pending row after finding this exact transaction.
+                    if record.is_pending() {
+                        if let Err(e) = queries.set_transaction_confirmed(
+                            &record.txid,
+                            Some((included.timestamp as i64, included.height)),
+                        ) {
+                            log::warn!(
+                                "Failed to confirm wallet tx {}: {}",
+                                hex::encode(record.txid),
+                                e
                             );
                         }
                     }
                 }
-            }
-            Err(e) => {
-                log::warn!("Failed to query pending outgoing transactions: {}", e);
-            }
-        }
-
-        // Include confirmed outgoing transactions (sends, stakes, unstakes)
-        if let Ok(confirmed_outgoing) = queries.list_confirmed_outgoing() {
-            for ctx in confirmed_outgoing
-                .into_iter()
-                .filter(|ctx| outgoing_touches_address(ctx))
-            {
-                if !seen_txids.contains(&ctx.txid) {
-                    seen_txids.insert(ctx.txid);
-                    let (confirmed_at, height) = ctx.confirmation.unwrap_or((ctx.created_at, 0));
-                    let confirmations = current_leaf_height.saturating_sub(height) as u32 + 1;
-                    let timestamp =
-                        get_block_timestamp(blockchain, &ctx.txid, None, confirmed_at as u64);
-
-                    transactions.push(TransactionSummary {
-                        txid: hex::encode(ctx.txid),
-                        amount: (-(ctx.amount as i64)).into(), // Negative for outgoing
-                        fee: ctx.fee.unwrap_or(0).into(),
-                        confirmations,
-                        timestamp,
-                        tx_type: ctx.tx_type.as_str().to_string(),
-                        execution_status: ctx
-                            .execution_status
-                            .map(|status| status.as_str().to_string()),
-                        maturity_status: maturity_status_for_txid(
-                            blockchain.as_ref(),
-                            &ctx.txid,
-                            current_leaf_height,
-                            Some(&wallet_pkhs),
-                        ),
-                    });
-                }
-            }
-        }
-
-        // Promote pending incoming receives to confirmed using the on-chain transaction
-        // index — independent of whether the output is still unspent. This is what keeps a
-        // receive visible after it is later spent (e.g. staked): once confirmed here it is
-        // returned by list_all_confirmed below regardless of UTXO state, instead of relying
-        // on the live-UTXO scan (which can no longer see a spent output).
-        if let Ok(pending_incoming) = queries.list_pending_incoming() {
-            for rec in pending_incoming {
-                if let Ok(Some(idx)) = blockchain.get_transaction_index(&rec.txid) {
-                    let height = blockchain
-                        .get_leaf_height_for_hash(&idx.block_hash)
-                        .unwrap_or(idx.block_height);
-                    let timestamp = get_block_timestamp(
-                        blockchain,
-                        &rec.txid,
-                        Some(height),
-                        rec.created_at as u64,
-                    );
-                    if let Err(e) = queries
-                        .set_transaction_confirmed(&rec.txid, Some((timestamp as i64, height)))
-                    {
-                        log::warn!(
-                            "Failed to confirm on-chain incoming tx {} in wallet DB: {}",
-                            hex::encode(rec.txid),
-                            e
-                        );
-                    }
-                }
-            }
-        }
-
-        // Include confirmed incoming transactions from DB (receive, coinbase, withdrawal)
-        // This ensures the UTXO scan (section 4) only catches newly discovered txs
-        if let Ok(all_confirmed) = queries.list_all_confirmed() {
-            for ctx in all_confirmed {
-                let is_utxo_bridge_deposit_record =
-                    matches!(ctx.tx_type, TransactionType::ContractCall)
-                        && pending_vm_amount_from_record(
-                            blockchain.as_ref(),
-                            &ctx,
-                            &wallet_pkhs,
-                            WalletHistorySurface::Utxo,
-                        )
-                        .is_some();
-
-                if !ctx.is_outgoing()
-                    && !transaction_record_is_incoming_for_pkhs(&ctx, &wallet_pkhs)
-                    && !is_utxo_bridge_deposit_record
-                {
-                    continue;
-                }
-                if ctx.is_outgoing() && !outgoing_touches_address(&ctx) {
-                    continue;
-                }
-
-                if !seen_txids.contains(&ctx.txid) {
-                    if matches!(
-                        ctx.tx_type,
-                        TransactionType::ContractDeploy
-                            | TransactionType::ContractCall
-                            | TransactionType::AccountTransfer
-                    ) && lookup_persisted_receipt(blockchain.as_ref(), &ctx.txid).is_none()
-                    {
-                        continue;
-                    }
-
-                    seen_txids.insert(ctx.txid);
-                    let (confirmed_at, db_height) = ctx.confirmation.unwrap_or((ctx.created_at, 0));
-
-                    // For coinbase/withdrawal, use UTXO creation_height (leaf height)
-                    // as source of truth. The wallet sync service may store the general
-                    // block height which differs from leaf height in this hybrid chain.
-                    let height = if matches!(
-                        ctx.tx_type,
-                        TransactionType::Coinbase | TransactionType::VmWithdrawal
-                    ) {
-                        (0u16..16)
-                            .find_map(|idx| {
-                                blockchain
-                                    .get_utxo(&ctx.txid, idx)
-                                    .ok()
-                                    .flatten()
-                                    .map(|u| u.creation_height)
-                            })
-                            .unwrap_or(db_height)
-                    } else {
-                        db_height
-                    };
-
-                    let confirmations = current_leaf_height.saturating_sub(height) as u32 + 1;
-                    let timestamp = get_block_timestamp(
-                        blockchain,
-                        &ctx.txid,
-                        Some(height),
-                        confirmed_at as u64,
-                    );
-
-                    // Determine sign based on tx type
-                    let amount = if matches!(
-                        ctx.tx_type,
-                        TransactionType::ContractDeploy
-                            | TransactionType::ContractCall
-                            | TransactionType::AccountTransfer
-                    ) {
-                        pending_vm_amount_from_record(
-                            blockchain.as_ref(),
-                            &ctx,
-                            &wallet_pkhs,
-                            WalletHistorySurface::Utxo,
-                        )
-                        .unwrap_or(ctx.amount as i64)
-                    } else if ctx.is_outgoing() {
-                        -(ctx.amount as i64)
-                    } else {
-                        ctx.amount as i64
-                    };
-
-                    let maturity_status = maturity_status_for_txid(
-                        blockchain.as_ref(),
-                        &ctx.txid,
-                        current_leaf_height,
-                        Some(&wallet_pkhs),
-                    )
-                    .or_else(|| match ctx.tx_type {
-                        TransactionType::Coinbase => {
-                            let age = current_leaf_height.saturating_sub(height);
-                            let remaining =
-                                xtal::consensus::validation::COINBASE_MATURITY.saturating_sub(age);
-                            Some(maturity_status("coinbase", "locked", remaining))
-                        }
-                        TransactionType::VmWithdrawal => {
-                            let age = current_leaf_height.saturating_sub(height);
-                            let remaining =
-                                xtal::consensus::validation::COINBASE_MATURITY.saturating_sub(age);
-                            Some(maturity_status("vm_withdrawal", "locked", remaining))
-                        }
-                        _ => None,
-                    });
-
-                    transactions.push(TransactionSummary {
-                        txid: hex::encode(ctx.txid),
-                        amount: amount.into(),
-                        fee: ctx.fee.unwrap_or(0).into(),
-                        confirmations,
-                        timestamp,
-                        tx_type: ctx.tx_type.as_str().to_string(),
-                        execution_status: ctx
-                            .execution_status
-                            .map(|status| status.as_str().to_string()),
-                        maturity_status,
-                    });
+                if let Some(summary) = utxo_record_summary(
+                    &record,
+                    inclusion.as_ref(),
+                    in_mempool,
+                    &wallet_pkhs,
+                    live.and_then(|entry| entry.maturity_status.clone()),
+                ) {
+                    seen_txids.insert(record.txid);
+                    transactions.push(summary);
                 }
             }
         }
@@ -2954,7 +2836,7 @@ pub async fn get_transaction_history(
         log::debug!("No wallet database available for outgoing transaction query");
     }
 
-    // 3. Scan mempool for relevant pending VM transactions
+    // Scan mempool for relevant pending VM transactions
     if let Some(ref wid) = query_wallet_id {
         if let Some(ref db) = wallet_db_ref {
             let queries = WalletQueries::new(db.connection()).for_wallet(wid.as_str());
@@ -2987,7 +2869,7 @@ pub async fn get_transaction_history(
         ));
     }
 
-    // 4. Scan mempool for incoming pending UTXO transactions
+    // Scan mempool for incoming pending UTXO transactions
     let now = current_unix_timestamp();
 
     for tx in mempool.get_transactions() {
@@ -3100,151 +2982,104 @@ pub async fn get_transaction_history(
         }
     }
 
-    // 5. Get confirmed transactions from blockchain UTXOs (two-phase approach)
-    // Phase 1: Collect — aggregate all UTXO amounts per txid across all wallet addresses
-    struct CollectedUtxoTx {
-        total_amount: u64,
-        is_coinbase: bool,
-        is_withdrawal: bool,
-        has_stake_output: bool,
-        has_unstake_output: bool,
-        creation_height: u64,
-        maturity_status: Option<MaturityStatus>,
-    }
-    let mut collected_utxos: HashMap<[u8; 32], CollectedUtxoTx> = HashMap::new();
-
-    if let Ok(utxos_by_pkh) = blockchain.get_utxos_for_addresses(&wallet_pkhs) {
-        for utxo_data in utxos_by_pkh.into_values().flatten() {
-            let parsed_stake = parse_stake_or_unstake_script(&utxo_data.output.script_pubkey);
-            let has_stake_output = parsed_stake
-                .as_ref()
-                .map(|info| info.is_stake)
-                .unwrap_or(false);
-            let has_unstake_output = parsed_stake
-                .as_ref()
-                .map(|info| !info.is_stake)
-                .unwrap_or(false);
-            let maturity_candidate = maturity_status_for_utxo(&utxo_data, current_leaf_height);
-            collected_utxos
-                .entry(utxo_data.outpoint.0)
-                .and_modify(|c| {
-                    c.total_amount += utxo_data.output.amount;
-                    c.is_coinbase |= utxo_data.is_coinbase;
-                    c.is_withdrawal |= utxo_data.is_withdrawal;
-                    c.has_stake_output |= has_stake_output;
-                    c.has_unstake_output |= has_unstake_output;
-                    c.maturity_status = combine_maturity_status(
-                        c.maturity_status.take(),
-                        maturity_candidate.clone(),
-                    );
-                })
-                .or_insert(CollectedUtxoTx {
-                    total_amount: utxo_data.output.amount,
-                    is_coinbase: utxo_data.is_coinbase,
-                    is_withdrawal: utxo_data.is_withdrawal,
-                    has_stake_output,
-                    has_unstake_output,
-                    creation_height: utxo_data.creation_height,
-                    maturity_status: maturity_candidate,
-                });
-        }
-    }
-
-    // Phase 2: Process — create summaries and DB records with correct aggregated amounts
+    // Discover live wallet outputs that sync hasn't recorded yet.
     for (tx_id, info) in &collected_utxos {
         if seen_txids.contains(tx_id) {
             continue;
         }
-        seen_txids.insert(*tx_id);
-
-        // Calculate confirmations
-        let confirmations = current_leaf_height.saturating_sub(info.creation_height) as u32 + 1;
-
-        // Determine transaction type and maturity status
-        let (tx_type, maturity_status) = if info.is_coinbase {
-            ("coinbase".to_string(), info.maturity_status.clone())
-        } else if info.is_withdrawal {
-            ("vm_withdrawal".to_string(), info.maturity_status.clone())
-        } else if info.has_unstake_output {
-            ("unstake".to_string(), info.maturity_status.clone())
-        } else if info.has_stake_output {
-            ("stake".to_string(), info.maturity_status.clone())
-        } else {
-            ("receive".to_string(), None)
+        // This scan can straddle a branch switch. Apply the same membership
+        // check before displaying or persisting a newly discovered output.
+        let Some(included) =
+            find_utxo_inclusion(tx_id, current_leaf_height, [info.creation_height], |h| {
+                blockchain.get_leaf_by_height(h).ok().flatten()
+            })
+        else {
+            continue;
         };
+        let found_tx = &included.tx;
+        let no_fee = matches!(
+            found_tx,
+            Transaction::Coinbase(_) | Transaction::VmWithdrawal(_)
+        );
+        let (input_details, tx_fee) = if no_fee {
+            (None, 0)
+        } else {
+            let parsed_inputs = found_tx
+                .utxo_inputs()
+                .and_then(|inputs| extract_inputs(inputs, blockchain).ok());
 
-        // Get block timestamp from the transaction index
-        let timestamp = get_block_timestamp(blockchain, tx_id, Some(info.creation_height), 0);
-
-        // Look up the full transaction from the block (needed for raw_tx in DB + fee for standard txs)
-        let found_tx_data = blockchain
-            .get_block_by_leaf_height(info.creation_height)
-            .ok()
-            .flatten()
-            .and_then(|block| {
-                block
-                    .transactions
+            let input_details = parsed_inputs.as_ref().and_then(|parsed| {
+                let details: Vec<InputDetail> = parsed
                     .iter()
-                    .find(|t| t.hash().ok().as_ref() == Some(tx_id))
-                    .map(|found_tx| {
-                        let raw = found_tx.encode();
-
-                        // Coinbase/withdrawal have no meaningful inputs or fees
-                        if info.is_coinbase || info.is_withdrawal {
-                            return (raw, None, 0);
-                        }
-
-                        let parsed_inputs = found_tx
-                            .utxo_inputs()
-                            .and_then(|inputs| extract_inputs(inputs, blockchain).ok());
-
-                        let input_details = parsed_inputs.as_ref().and_then(|parsed| {
-                            let details: Vec<InputDetail> = parsed
-                                .iter()
-                                .map(|i| InputDetail {
-                                    txid: i.txid.clone(),
-                                    index: i.output_index,
-                                    amount: i.amount.map(Shards::get).unwrap_or(0),
-                                    address: i.address.clone(),
-                                })
-                                .collect();
-                            InputDetail::serialize_list(&details)
-                        });
-
-                        let fee = parsed_inputs
-                            .as_ref()
-                            .map(|parsed| {
-                                let total_in: u64 = parsed
-                                    .iter()
-                                    .filter_map(|i| i.amount)
-                                    .map(Shards::get)
-                                    .sum();
-                                let total_out: u64 =
-                                    found_tx.utxo_outputs().iter().map(|o| o.amount).sum();
-                                if total_in > 0 && parsed.iter().all(|i| i.amount.is_some()) {
-                                    total_in.saturating_sub(total_out)
-                                } else {
-                                    0
-                                }
-                            })
-                            .unwrap_or(0);
-
-                        (raw, input_details, fee)
+                    .map(|i| InputDetail {
+                        txid: i.txid.clone(),
+                        index: i.output_index,
+                        amount: i.amount.map(Shards::get).unwrap_or(0),
+                        address: i.address.clone(),
                     })
+                    .collect();
+                InputDetail::serialize_list(&details)
             });
 
-        let (raw_tx, input_details, tx_fee) =
-            found_tx_data.unwrap_or_else(|| (Vec::new(), None, 0));
+            let fee = parsed_inputs
+                .as_ref()
+                .map(|parsed| {
+                    let total_in: u64 = parsed
+                        .iter()
+                        .filter_map(|i| i.amount)
+                        .map(Shards::get)
+                        .sum();
+                    let total_out: u64 = found_tx.utxo_outputs().iter().map(|o| o.amount).sum();
+                    if total_in > 0 && parsed.iter().all(|i| i.amount.is_some()) {
+                        total_in.saturating_sub(total_out)
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+
+            (input_details, fee)
+        };
+
+        // Use the same sign, ownership and maturity rules on the first
+        // refresh as on subsequent reads from the wallet database.
+        let Some((tx_type, amount)) =
+            discovered_utxo_amount(found_tx, input_details.as_deref(), &wallet_pkhs)
+        else {
+            continue;
+        };
+        let record = TransactionRecord {
+            txid: *tx_id,
+            raw_tx: found_tx.encode(),
+            tx_type,
+            amount,
+            fee: (!no_fee).then_some(tx_fee),
+            to_address: None,
+            memo: None,
+            created_at: included.timestamp as i64,
+            confirmation: Some((included.timestamp as i64, included.height)),
+            expires_at: None,
+            priority: None,
+            input_details,
+            execution_status: None,
+        };
+        let Some(summary) = utxo_record_summary(
+            &record,
+            Some(&included),
+            false,
+            &wallet_pkhs,
+            info.maturity_status.clone(),
+        ) else {
+            continue;
+        };
+        transactions.push(summary);
 
         // Store in wallet DB if not already present (captures input_details while resolvable)
         if let (Some(ref db), Some(ref wid)) = (&wallet_db_ref, &query_wallet_id) {
             let q = WalletQueries::new(db.connection()).for_wallet(wid.as_str());
             match q.get_transaction(tx_id).ok().flatten() {
                 Some(existing) if existing.is_pending() => {
-                    if let Err(e) = q.set_transaction_confirmed(
-                        tx_id,
-                        Some((timestamp as i64, info.creation_height)),
-                    ) {
+                    if let Err(e) = q.set_transaction_confirmed(tx_id, record.confirmation) {
                         log::warn!(
                             "Failed to confirm tracked incoming tx {} in wallet DB: {}",
                             hex::encode(tx_id),
@@ -3254,54 +3089,12 @@ pub async fn get_transaction_history(
                 }
                 Some(_) => {}
                 None => {
-                    let record_tx_type = if info.is_coinbase {
-                        TransactionType::Coinbase
-                    } else if info.is_withdrawal {
-                        TransactionType::VmWithdrawal
-                    } else if info.has_unstake_output {
-                        TransactionType::Unstake
-                    } else if info.has_stake_output {
-                        TransactionType::Stake
-                    } else {
-                        TransactionType::Receive
-                    };
-
-                    let record = TransactionRecord {
-                        txid: *tx_id,
-                        raw_tx,
-                        tx_type: record_tx_type,
-                        amount: info.total_amount,
-                        fee: if info.is_coinbase || info.is_withdrawal {
-                            None
-                        } else {
-                            Some(tx_fee)
-                        },
-                        to_address: None,
-                        memo: None,
-                        created_at: timestamp as i64,
-                        confirmation: Some((timestamp as i64, info.creation_height)),
-                        expires_at: None,
-                        priority: None,
-                        input_details,
-                        execution_status: None,
-                    };
                     if let Err(e) = q.insert_transaction(&record) {
-                        log::warn!("Failed to store incoming tx in wallet DB: {}", e);
+                        log::warn!("Failed to store discovered tx in wallet DB: {}", e);
                     }
                 }
             }
         }
-
-        transactions.push(TransactionSummary {
-            txid: hex::encode(tx_id),
-            amount: (info.total_amount as i64).into(),
-            fee: tx_fee.into(),
-            confirmations,
-            timestamp,
-            tx_type,
-            execution_status: None,
-            maturity_status,
-        });
     }
 
     if let Some(filter) = tx_type_filter
@@ -3496,45 +3289,6 @@ pub async fn get_transaction_detail(
         receipt,
         maturity_status,
     }))
-}
-
-/// Look up the timestamp of a leaf block at the given height.
-fn leaf_timestamp(blockchain: &xtal::blockchain::Blockchain, leaf_height: u64) -> Option<u64> {
-    blockchain
-        .get_block_by_leaf_height(leaf_height)
-        .ok()
-        .flatten()
-        .map(|block| block.header.timestamp)
-}
-
-/// Look up the block timestamp for a transaction.
-///
-/// Resolution order:
-/// 1. Transaction index → leaf height → block timestamp
-/// 2. Caller-provided `leaf_height` → block timestamp (for UTXO-sourced txs)
-/// 3. `fallback` value
-fn get_block_timestamp(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-    leaf_height: Option<u64>,
-    fallback: u64,
-) -> u64 {
-    // The tx index stores the leaf height a transaction was included in.
-    if let Ok(Some(idx)) = blockchain.get_transaction_index(txid) {
-        if let Some(ts) = leaf_timestamp(blockchain, idx.block_height) {
-            return ts;
-        }
-    }
-
-    // For UTXO-sourced transactions, the caller provides the leaf height
-    // directly (from utxo_data.creation_height).
-    if let Some(lh) = leaf_height {
-        if let Some(ts) = leaf_timestamp(blockchain, lh) {
-            return ts;
-        }
-    }
-
-    fallback
 }
 
 fn current_unix_timestamp() -> u64 {
@@ -4123,24 +3877,6 @@ fn classify_vm_wallet_transaction(
         }
         _ => None,
     }
-}
-
-fn pending_vm_amount_from_record(
-    blockchain: &xtal::blockchain::Blockchain,
-    record: &TransactionRecord,
-    wallet_pkhs: &std::collections::HashSet<[u8; 20]>,
-    surface: WalletHistorySurface,
-) -> Option<i64> {
-    let tx = Transaction::decode(&mut record.raw_tx.as_slice()).ok()?;
-    classify_vm_wallet_transaction(
-        Some(blockchain),
-        &tx,
-        wallet_pkhs,
-        None,
-        record.input_details.as_deref(),
-        surface,
-    )
-    .map(|info| info.summary_amount)
 }
 
 fn vm_summary_from_record(
@@ -5397,6 +5133,207 @@ mod tests {
     use xtal::vm::{ContractEvent, PendingWithdrawal};
     use xtal::wallet::vm_sweep::PlannedSweepLeg;
 
+    fn history_leaf(extranonce: u64, timestamp: u64) -> Arc<Block> {
+        use xtal::blockchain::BlockType;
+        use xtal::transaction::coinbase::{create_coinbase_input, CoinbaseTransaction};
+
+        let reward = Transaction::Coinbase(CoinbaseTransaction::MultiSplit {
+            coinbase_input: create_coinbase_input(42, extranonce, None),
+            output: TxOut {
+                amount: 500,
+                currency: CurrencyType::XTAL,
+                script_pubkey: p2pkh_script_pubkey(&[1; 20]),
+            },
+            stem_outputs: vec![],
+            fruit_outputs: vec![TxOut {
+                amount: 100,
+                currency: CurrencyType::XTAL,
+                script_pubkey: create_stake_script(&[2; 20], &[3; 20], 100),
+            }],
+        });
+        use xtal::transaction::{StakeTransaction, UnstakeTransaction, VmWithdrawalTransaction};
+        let output = TxOut {
+            amount: 100 + extranonce,
+            currency: CurrencyType::XTAL,
+            script_pubkey: p2pkh_script_pubkey(&[1; 20]),
+        };
+        let stake = TxOut {
+            script_pubkey: create_stake_script(&[1; 20], &[3; 20], output.amount),
+            ..output.clone()
+        };
+        let unstake = TxOut {
+            script_pubkey: create_unstake_script(&[1; 20], &[3; 20], output.amount),
+            ..output.clone()
+        };
+        let transactions = vec![
+            reward,
+            Transaction::Standard(StandardTransaction::new(vec![], vec![output.clone()])),
+            Transaction::Stake(StakeTransaction::new(vec![], vec![stake])),
+            Transaction::Unstake(UnstakeTransaction::new(vec![], vec![unstake])),
+            Transaction::VmWithdrawal(VmWithdrawalTransaction {
+                withdrawal_input: xtal::transaction::vm_withdrawal::create_withdrawal_input(
+                    41, [4; 32],
+                ),
+                output,
+            }),
+        ];
+        Arc::new(
+            Block::builder()
+                .block_type(BlockType::Leaf)
+                .previous_block_hash([0; 32])
+                .transactions(transactions)
+                .timestamp(timestamp)
+                .froot([0; 32])
+                .merkle_root([0; 32])
+                .nonce(0)
+                .difficulty(Default::default())
+                .miner_pkh([1; 20])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn history_record(
+        tx: &Transaction,
+        tx_type: TransactionType,
+        amount: u64,
+    ) -> TransactionRecord {
+        TransactionRecord {
+            txid: tx.id().unwrap(),
+            raw_tx: tx.encode(),
+            tx_type,
+            amount,
+            fee: None,
+            to_address: None,
+            memo: None,
+            created_at: 1,
+            confirmation: Some((1, 42)),
+            expires_at: None,
+            priority: None,
+            input_details: None,
+            execution_status: None,
+        }
+    }
+
+    #[test]
+    fn reorg_event_excludes_transactions_mined_again_on_the_winning_branch() {
+        let old = history_leaf(1, 100);
+        let mut replacement = history_leaf(2, 200);
+        Arc::make_mut(&mut replacement)
+            .transactions
+            .push(old.transactions[1].clone());
+        let removed = std::slice::from_ref(&old);
+        let missing = crate::events::removed_utxo_txids(removed, &[replacement]);
+        let expected: HashSet<_> = old
+            .transactions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != 1)
+            .map(|(_, tx)| hex::encode(tx.id().unwrap()))
+            .collect();
+        assert_eq!(missing.into_iter().collect::<HashSet<_>>(), expected);
+        assert!(crate::events::removed_utxo_txids(removed, &[history_leaf(1, 300)]).is_empty());
+    }
+
+    #[test]
+    fn reorg_replaces_same_height_transactions_in_wallet_and_validator_history() {
+        use TransactionType::*;
+        let old = history_leaf(1, 100);
+        let live = history_leaf(2, 200);
+        for (index, kind, owner, amount) in [
+            (0, Coinbase, 1, 500),
+            (0, Coinbase, 2, 100), // validator's auto-staked output
+            (1, Receive, 1, 102),
+            (1, Send, 3, 102),
+            (2, Stake, 1, 102),
+            (3, Unstake, 1, 102),
+            (4, VmWithdrawal, 1, 102),
+        ] {
+            let owners = HashSet::from([[owner; 20]]);
+            let stale = history_record(&old.transactions[index], kind, amount);
+            let winner = history_record(&live.transactions[index], kind, amount);
+            if kind != Send {
+                assert_eq!(
+                    discovered_utxo_amount(&live.transactions[index], None, &owners),
+                    Some((kind, amount))
+                );
+            }
+            let history: Vec<_> = [&stale, &winner]
+                .into_iter()
+                .filter_map(|record| {
+                    let inclusion =
+                        find_utxo_inclusion(&record.txid, 42, record.height(), |height| {
+                            (height == 42).then(|| live.clone())
+                        });
+                    utxo_record_summary(record, inclusion.as_ref(), false, &owners, None)
+                })
+                .collect();
+            assert_eq!(history.len(), 1, "{kind:?}");
+            assert_eq!(history[0].txid, hex::encode(winner.txid));
+            let sign = if kind.is_outgoing() { -1 } else { 1 };
+            assert_eq!(history[0].amount.get(), sign * amount as i64);
+            assert_eq!(history[0].confirmations, 1);
+            assert_eq!(history[0].timestamp, 200);
+            assert_eq!(history[0].tx_type, kind.as_str());
+            if matches!(kind, Coinbase | VmWithdrawal) {
+                assert_eq!(
+                    history[0]
+                        .maturity_status
+                        .as_ref()
+                        .unwrap()
+                        .blocks_until_mature,
+                    COINBASE_MATURITY
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discovered_standard_transaction_with_change_is_a_send() {
+        let leaf = history_leaf(2, 200);
+        let tx = &leaf.transactions[1]; // 102 shards returned as change
+        let inputs = InputDetail::serialize_list(&[InputDetail {
+            txid: hex::encode([8; 32]),
+            index: 0,
+            amount: 302,
+            address: Some(format_utxo_address(&[1; 20])),
+        }]);
+        let owners = HashSet::from([[1; 20]]);
+        assert_eq!(
+            discovered_utxo_amount(tx, inputs.as_deref(), &owners),
+            Some((TransactionType::Send, 200))
+        );
+    }
+
+    #[test]
+    fn spent_utxo_can_move_to_another_leaf_without_a_live_output() {
+        let old = history_leaf(1, 100);
+        let live = history_leaf(2, 200);
+        let owners = HashSet::from([[1; 20]]);
+        let mut record = history_record(&live.transactions[1], TransactionType::Receive, 102);
+        record.raw_tx.clear();
+        let lookup = |height| match height {
+            42 => Some(old.clone()),
+            43 => Some(live.clone()),
+            _ => None,
+        };
+        let included = find_utxo_inclusion(&record.txid, 45, [42, 43], lookup).unwrap();
+        let row = utxo_record_summary(&record, Some(&included), false, &owners, None).unwrap();
+        assert_eq!(row.confirmations, 3);
+        assert_eq!(row.timestamp, 200);
+        assert!(find_utxo_inclusion(&record.txid, 42, [43], lookup).is_none());
+        assert!(find_utxo_inclusion(&record.txid, 45, [42], lookup).is_none());
+        assert!(find_utxo_inclusion(&record.txid, 45, [43], |_| None).is_none());
+        assert!(utxo_record_summary(
+            &record,
+            Some(&included),
+            false,
+            &HashSet::from([[9; 20]]),
+            None
+        )
+        .is_none());
+    }
+
     fn balance_utxo(outpoint_tag: u8, amount: u64, script: Script) -> UtxoData {
         UtxoData {
             outpoint: ([outpoint_tag; 32], 0),
@@ -6419,14 +6356,14 @@ mod tests {
 
     #[test]
     fn pending_outgoing_missing_from_fresh_mempool_stays_pending() {
-        assert_eq!(
-            resolve_pending_outgoing(None),
-            PendingOutgoingResolution::Pending,
-            "local mempool absence must not delete or hide a persisted pending transaction"
-        );
-        assert_eq!(
-            resolve_pending_outgoing(Some(42)),
-            PendingOutgoingResolution::Confirmed { leaf_height: 42 }
-        );
+        let mut record = send_record(&[1; 20], &[[2; 20]]);
+        let owners = HashSet::from([[1; 20]]);
+        let summary = |record: &TransactionRecord, in_mempool| {
+            utxo_record_summary(record, None, in_mempool, &owners, None)
+        };
+        assert_eq!(summary(&record, false).unwrap().confirmations, 0);
+        record.confirmation = Some((100, 42));
+        assert!(summary(&record, false).is_none());
+        assert_eq!(summary(&record, true).unwrap().confirmations, 0);
     }
 }

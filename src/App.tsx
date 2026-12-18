@@ -30,6 +30,7 @@ import { useUiStore, useBlockchainStore, useNetworkStore, useMiningStore, useWal
 import { useNodeWebSocket, useTauriEvent, useMediaQuery, type WebSocketMessage } from "@/hooks";
 import { tauriCommand } from "@/hooks/useTauriCommand";
 import { restoreWalletSessions } from "@/stores/walletSession";
+import { refreshHistoryAfterReorg } from "@/stores/transactionHistory";
 import { useDiagnosticMonitor, useRenderTracker } from "@/hooks/useDiagnosticMonitor";
 import type {
   BlockSummary,
@@ -850,10 +851,7 @@ function AppContent() {
         message: `Depth: ${depth} blocks. Removed: ${removedCount}, Added: ${addedCount}`,
         duration: 10000,
       });
-      // Trigger wallet refresh since balances may have changed
-      if (walletIsLoaded) {
-        requestWalletRefresh(true);
-      }
+      refreshHistoryAfterReorg(event.data.removedUtxoTxids);
       // Trigger blockchain refresh so explorer drops reorged blocks
       requestBlockchainRefresh(true);
     }
