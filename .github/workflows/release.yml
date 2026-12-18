@@ -211,6 +211,11 @@ jobs:
           projectPath: .
           args: --target ${{ matrix.target }}
 
+      # Inspect the exact frontend built by Tauri before the draft can be published.
+      - name: Verify Intel macOS WebKit compatibility
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: npm run check:mac-intel
+
   publish:
     needs: [prepare, build]
     runs-on: ubuntu-latest
