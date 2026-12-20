@@ -26,8 +26,12 @@ function formatParams(params: RpcRequest["params"]): string {
   return JSON.stringify(params);
 }
 
+// The console unmounts on every tab switch. Keep the draft command at module
+// scope so typed text survives, matching the global RPC history it submits to.
+let commandDraft = "";
+
 export default function RpcConsole() {
-  const [command, setCommand] = useState("");
+  const [command, setCommand] = useState(commandDraft);
   const { rpcHistory, addRpcEntry, clearRpcHistory } = useUiStore();
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [isExecuting, setIsExecuting] = useState(false);
@@ -36,6 +40,28 @@ export default function RpcConsole() {
 
   const outputRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Keep the module-scope draft in sync with the field.
+  useEffect(() => {
+    commandDraft = command;
+  }, [command]);
+
+  // Focus the field on mount so the console is ready for input after a tab
+  // switch, like a terminal.
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  // Disabling the input during a run drops focus to <body>. Take it back when
+  // the field is re-enabled, but only if nothing else grabbed it in between.
+  const wasExecuting = useRef(false);
+  useEffect(() => {
+    if (wasExecuting.current && !isExecuting &&
+        (document.activeElement === null || document.activeElement === document.body)) {
+      inputRef.current?.focus();
+    }
+    wasExecuting.current = isExecuting;
+  }, [isExecuting]);
 
   const { execute: executeRpc, error: rpcError } = useTauriCommand<RpcConsoleResponse>("execute_rpc");
   const { execute: getMethods, data: methods } = useTauriCommand<string[]>("get_rpc_methods");
