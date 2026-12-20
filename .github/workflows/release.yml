@@ -14,6 +14,7 @@ jobs:
       contents: write
     outputs:
       release_id: ${{ steps.create_release.outputs.result }}
+      xtal_rev: ${{ steps.resolve_xtal.outputs.rev }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -34,6 +35,24 @@ jobs:
           if any(value != version for value in versions) or os.environ["RELEASE_TAG"] != f"v{version}":
               raise SystemExit("Release tag, Cargo version and frontend versions must match")
           PY
+
+      - name: Resolve latest xtal backend commit
+        id: resolve_xtal
+        shell: bash
+        env:
+          BACKEND_REPO: xtal-labs/xtal
+        run: |
+          set -euo pipefail
+          # The backend repo is private; reuse the ORG_PAT credential pattern the
+          # build jobs use so ls-remote can resolve HEAD without interactive auth.
+          git config --global url."https://x-access-token:${{ secrets.ORG_PAT }}@github.com/".insteadOf "https://github.com/"
+          XTAL_REV=$(git ls-remote "https://github.com/${BACKEND_REPO}.git" HEAD | cut -f1)
+          if [[ ! "$XTAL_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve latest commit of ${BACKEND_REPO}" >&2
+            exit 1
+          fi
+          echo "Bundling ${BACKEND_REPO} @ ${XTAL_REV:0:12}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "rev=${XTAL_REV}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         env:
@@ -120,7 +139,7 @@ jobs:
       - name: Pin the bundled xtal backend for release builds
         shell: bash
         env:
-          XTAL_REV: d67265cd277195f9c714b077d1e2525663304564
+          XTAL_REV: ${{ needs.prepare.outputs.xtal_rev }}
         run: |
           sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "'"$XTAL_REV"'" }#' Cargo.toml
           rm -f Cargo.toml.bak
