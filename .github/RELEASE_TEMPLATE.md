@@ -23,6 +23,23 @@ before going back to the old version.
 - **Intel Macs** — The desktop interface includes compatibility fixes for
   older WebKit versions. Check the wallet, mining controls and charts.
 
+### Wallet improvements
+
+The bundled backend ships these wallet fixes since 1.0.0-rc.3:
+
+- **Per-wallet gap limits** — every wallet picks a randomized address gap
+  (256–768) at creation, shared across its mining, receiving and VM pools,
+  and mining keys are no longer recycled when one goes missing.
+- **Unlock refills every pool** — unlocking now replenishes the mining,
+  receiving and VM address pools; previously only mining keys were topped
+  up and the other pools could run dry while the wallet stayed unlocked.
+- **View-only after signer expiry** — a wallet keeps working in view-only
+  mode between signer expiry and the auto-lock task, and a delayed poll can
+  no longer extend the unlock window.
+- **VM transaction epochs** — VM transaction lookups resolve the epoch from
+  the finalizing segment's carrier, fixing history lookups at epoch
+  boundaries.
+
 ### Compatibility
 
 The bundled node checks that a sender can cover the full gas budget and value
@@ -30,8 +47,8 @@ at each transaction's turn. An underfunded transaction invalidates the stem.
 Older nodes may disagree with this decision. Coordinate the upgrade with
 other miners and validators before testing.
 
-The Windows MSI uses product version `0.99.3` for upgrade ordering.
-The application reports `1.0.0-rc.3`.
+The Windows MSI uses product version `0.99.4` for upgrade ordering.
+The application reports `1.0.0-rc.4`.
 
 ---
 
