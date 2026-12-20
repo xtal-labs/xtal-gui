@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::State;
 use xtal::fruit::codec::{Decode, Encode};
-use xtal::fruit::core::FruitTx;
 
 use xtal::address::encode_sh;
 use xtal::address_format::{format_contract_address, format_utxo_address, parse_address_input};
@@ -3984,20 +3983,11 @@ pub(crate) fn find_transaction_in_block_or_fruits(
             .iter()
             .find(|fruit_tx| fruit_tx.hash() == *txid)
         {
-            return Some(fruit_tx_to_transaction(fruit_tx));
+            return Some(fruit_tx.as_transaction().clone());
         }
     }
 
     None
-}
-
-/// Lift a fruit-carried VM transaction into the unified `Transaction` enum.
-pub(crate) fn fruit_tx_to_transaction(fruit_tx: &FruitTx) -> Transaction {
-    match fruit_tx {
-        FruitTx::AccountTransfer(tx) => Transaction::AccountTransfer(tx.clone()),
-        FruitTx::ContractCall(tx) => Transaction::ContractCall(tx.clone()),
-        FruitTx::ContractDeploy(tx) => Transaction::ContractDeploy(tx.clone()),
-    }
 }
 
 fn resolve_active_stem_transaction_context(
@@ -4052,7 +4042,7 @@ fn resolve_vm_indexed_transaction_context(
                 .transactions
                 .iter()
                 .find(|fruit_tx| fruit_tx.hash() == *txid)
-                .map(fruit_tx_to_transaction)
+                .map(|tx| tx.as_transaction().clone())
         })
         .or_else(|| {
             stem_block
@@ -4487,16 +4477,10 @@ fn collect_active_stem_vm_transactions(
                     continue;
                 }
 
-                let tx = match fruit_tx {
-                    FruitTx::AccountTransfer(tx) => Transaction::AccountTransfer(tx.clone()),
-                    FruitTx::ContractCall(tx) => Transaction::ContractCall(tx.clone()),
-                    FruitTx::ContractDeploy(tx) => Transaction::ContractDeploy(tx.clone()),
-                };
-
                 let raw_receipt = receipts_by_tx.get(&tx_hash).copied();
                 let Some(view) = classify_vm_wallet_transaction(
                     Some(blockchain),
-                    &tx,
+                    fruit_tx.as_transaction(),
                     wallet_pkhs,
                     raw_receipt,
                     None,

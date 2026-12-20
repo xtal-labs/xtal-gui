@@ -30,8 +30,8 @@ at each transaction's turn. An underfunded transaction invalidates the stem.
 Older nodes may disagree with this decision. Coordinate the upgrade with
 other miners and validators before testing.
 
-The Windows MSI uses product version `0.99.1` for upgrade ordering.
-The application reports `1.0.0-rc.1`.
+The Windows MSI uses product version `0.99.2` for upgrade ordering.
+The application reports `1.0.0-rc.2`.
 
 ---
 

@@ -19,7 +19,7 @@ use xtal::config::XTAL_MIN_STAKE_OUTPUT;
 use xtal::consensus::validation::COINBASE_MATURITY;
 use xtal::crypto::hash_public_key;
 use xtal::difficulty::DEFAULT_STEM_DIFFICULTY_RATIO;
-use xtal::fruit::core::FruitTx;
+use xtal::fruit::core::{FruitTx, FruitTxRef};
 use xtal::fruit::FruitHeaderWithSig;
 use xtal::interfaces::ChainDataProvider;
 use xtal::node::health::ChainHealth;
@@ -836,8 +836,8 @@ pub struct FruitDetail {
 }
 
 fn summarize_fruit_transaction(tx: &FruitTx) -> FruitTransactionSummary {
-    match tx {
-        FruitTx::AccountTransfer(at_tx) => FruitTransactionSummary {
+    match tx.view() {
+        FruitTxRef::AccountTransfer(at_tx) => FruitTransactionSummary {
             txid: hex::encode(tx.hash()),
             tx_type: "account_transfer".to_string(),
             vm_type: "Account Transfer".to_string(),
@@ -847,7 +847,7 @@ fn summarize_fruit_transaction(tx: &FruitTx) -> FruitTransactionSummary {
             to: Some(hex::encode(at_tx.recipient)),
             nonce: at_tx.nonce,
         },
-        FruitTx::ContractCall(cc_tx) => FruitTransactionSummary {
+        FruitTxRef::ContractCall(cc_tx) => FruitTransactionSummary {
             txid: hex::encode(tx.hash()),
             tx_type: "contract_call".to_string(),
             vm_type: "Contract Call".to_string(),
@@ -857,7 +857,7 @@ fn summarize_fruit_transaction(tx: &FruitTx) -> FruitTransactionSummary {
             to: Some(hex::encode(cc_tx.contract_address)),
             nonce: cc_tx.nonce,
         },
-        FruitTx::ContractDeploy(cd_tx) => FruitTransactionSummary {
+        FruitTxRef::ContractDeploy(cd_tx) => FruitTransactionSummary {
             txid: hex::encode(tx.hash()),
             tx_type: "contract_deploy".to_string(),
             vm_type: "Contract Deploy".to_string(),
