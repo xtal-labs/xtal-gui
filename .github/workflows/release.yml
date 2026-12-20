@@ -14,9 +14,11 @@ jobs:
       contents: write
     outputs:
       release_id: ${{ steps.create_release.outputs.result }}
-      xtal_rev: ${{ steps.resolve_xtal.outputs.rev }}
+      xtal_rev: ${{ steps.resolve_xtal.outputs.commit }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Verify release version
         env:
@@ -36,23 +38,35 @@ jobs:
               raise SystemExit("Release tag, Cargo version and frontend versions must match")
           PY
 
-      - name: Resolve latest xtal backend commit
-        id: resolve_xtal
-        shell: bash
+      - name: Check backend credential availability
         env:
-          BACKEND_REPO: xtal-labs/xtal
+          HAS_ORG_PAT: ${{ secrets.ORG_PAT != '' }}
         run: |
-          set -euo pipefail
-          # The backend repo is private; reuse the ORG_PAT credential pattern the
-          # build jobs use so ls-remote can resolve HEAD without interactive auth.
-          git config --global url."https://x-access-token:${{ secrets.ORG_PAT }}@github.com/".insteadOf "https://github.com/"
-          XTAL_REV=$(git ls-remote "https://github.com/${BACKEND_REPO}.git" HEAD | cut -f1)
-          if [[ ! "$XTAL_REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::could not resolve latest commit of ${BACKEND_REPO}" >&2
+          if [[ "$HAS_ORG_PAT" != true ]]; then
+            echo "::error::ORG_PAT is unavailable. Check Actions secret access for xtal-labs/xtal-gui."
             exit 1
           fi
-          echo "Bundling ${BACKEND_REPO} @ ${XTAL_REV:0:12}" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "rev=${XTAL_REV}" >> "$GITHUB_OUTPUT"
+
+      # A separate checkout keeps the GUI's GITHUB_TOKEN out of backend requests.
+      # Omit ref here only, so the default branch is resolved once per release.
+      - name: Resolve latest xtal backend commit with ORG_PAT
+        id: resolve_xtal
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: xtal-labs/xtal
+          token: ${{ secrets.ORG_PAT }}
+          persist-credentials: false
+          path: xtal
+
+      - name: Verify backend revision
+        env:
+          XTAL_REV: ${{ steps.resolve_xtal.outputs.commit }}
+        run: |
+          if [[ ! "$XTAL_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve latest commit of xtal-labs/xtal"
+            exit 1
+          fi
+          echo "Bundling xtal-labs/xtal @ $XTAL_REV" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Generate release notes
         env:
@@ -95,8 +109,9 @@ jobs:
     needs: prepare
     permissions:
       contents: write
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: true
+    defaults:
+      run:
+        working-directory: crystal-gui
     strategy:
       fail-fast: false
       matrix:
@@ -131,19 +146,20 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # Match the local layout so Cargo's xtal = { path = ".." } works unchanged.
+      - name: Check out pinned xtal backend
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: xtal-labs/xtal
+          ref: ${{ needs.prepare.outputs.xtal_rev }}
+          token: ${{ secrets.ORG_PAT }}
+          persist-credentials: false
 
-      - name: Configure git auth
-        run: git config --global url."https://x-access-token:${{ secrets.ORG_PAT }}@github.com/".insteadOf "https://github.com/"
-
-      - name: Pin the bundled xtal backend for release builds
-        shell: bash
-        env:
-          XTAL_REV: ${{ needs.prepare.outputs.xtal_rev }}
-        run: |
-          sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "'"$XTAL_REV"'" }#' Cargo.toml
-          rm -f Cargo.toml.bak
-          grep -Fq "rev = \"$XTAL_REV\"" Cargo.toml
+      - name: Check out GUI release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: crystal-gui
+          persist-credentials: false
 
       # WiX needs a numeric product version. Keep RCs between 0.9.x and
       # stable 1.0.0 for upgrades. The app and filenames retain their SemVer.
@@ -160,6 +176,7 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
+          cache-dependency-path: crystal-gui/package-lock.json
 
       - name: Install frontend dependencies
         run: npm ci
@@ -173,6 +190,8 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crystal-gui
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -237,10 +256,9 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_NET_GIT_FETCH_WITH_CLI: true
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          projectPath: .
+          projectPath: crystal-gui
           args: --target ${{ matrix.target }}
 
       # Inspect the exact frontend built by Tauri before the draft can be published.
