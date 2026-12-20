@@ -359,12 +359,14 @@ export default function Wallet() {
       setIsLoading(true);
       setError(null);
       try {
+        const name = useWalletStore.getState().walletName;
         const [balanceResult, addressesResult] = await Promise.all([
           tauriCommand<WalletBalance>("get_wallet_balance"),
           tauriCommand<Address[]>("get_addresses", { limit: 20 }),
           loadTransactionPage("wallet", requestedPage, transactionHistoryFilters(requestedFilter)),
         ]);
 
+        if (useWalletStore.getState().walletName !== name) return;
         setBalance(balanceResult);
         setAddresses(addressesResult);
 
@@ -402,8 +404,12 @@ export default function Wallet() {
     }
   }, [isLoaded, walletName, refreshWalletData]);
 
-  // Refresh wallet data when triggered by new blocks (via store trigger)
+  // Mount already fetches the current wallet. Only react to new triggers,
+  // not a recovery or block refresh that happened while this tab was closed.
+  const previousRefresh = useRef(refreshTrigger);
   useEffect(() => {
+    if (previousRefresh.current === refreshTrigger) return;
+    previousRefresh.current = refreshTrigger;
     if (refreshTrigger > 0 && isLoaded) {
       refreshWalletData();
     }

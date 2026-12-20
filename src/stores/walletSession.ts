@@ -23,9 +23,11 @@ export async function restoreLoadedWallet() {
 
 async function restoreWalletBalances() {
   const name = await restoreLoadedWallet();
-  if (!name) return;
+  if (name) await refreshWalletBalances(name);
+}
 
-  // The dashboard renders before either wallet panel has mounted.
+// The dashboard can be visible while the wallet panel is unmounted.
+export async function refreshWalletBalances(name: string) {
   await Promise.all([
     tauriCommand<WalletBalance>("get_wallet_balance").then((balance) => {
       const wallet = useWalletStore.getState();

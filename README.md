@@ -194,6 +194,8 @@ Screenshots coming soon.
 
 If you want to contribute to Crystal GUI, see [CONTRIBUTING.md](CONTRIBUTING.md) for local workflow, repository boundaries, verification expectations, and contribution guidelines.
 
+For releases, follow the [Crystal GUI release guide](docs/RELEASING.md). It covers version updates, tag pushes, automatic publication, and troubleshooting private backend access.
+
 ## License
 
 MIT

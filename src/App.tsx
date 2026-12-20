@@ -29,7 +29,7 @@ import { cn, formatXtalFull } from "@/lib/utils";
 import { useUiStore, useBlockchainStore, useNetworkStore, useMiningStore, useWalletStore, useValidatorStore, useDashboardStore, useTourStore, type Tab, type NodeConnectionState } from "@/stores";
 import { useNodeWebSocket, useTauriEvent, useMediaQuery, type WebSocketMessage } from "@/hooks";
 import { tauriCommand } from "@/hooks/useTauriCommand";
-import { restoreWalletSessions } from "@/stores/walletSession";
+import { refreshWalletBalances, restoreWalletSessions } from "@/stores/walletSession";
 import { refreshHistoryAfterReorg } from "@/stores/transactionHistory";
 import { useDiagnosticMonitor, useRenderTracker } from "@/hooks/useDiagnosticMonitor";
 import type {
@@ -477,6 +477,7 @@ function AppContent() {
   const addMinedBlock = useMiningStore((state) => state.addMinedBlock);
 
   const walletIsLoaded = useWalletStore((state) => state.isLoaded);
+  const walletName = useWalletStore((state) => state.walletName);
   const setWalletLoaded = useWalletStore((state) => state.setLoaded);
   const setWalletBalance = useWalletStore((state) => state.setBalance);
   const setWalletAddresses = useWalletStore((state) => state.setAddresses);
@@ -1279,6 +1280,24 @@ function AppContent() {
           </div>
         )}
 
+        {/* Keep recovery mounted across tab changes, scoped to the loaded wallet. */}
+        <WalletRecoveryModal
+          key={walletName}
+          walletName={walletName}
+          open={recoveryOpen}
+          onOpen={() => setRecoveryOpen(true)}
+          onClose={() => setRecoveryOpen(false)}
+          onRecovered={(name) => {
+            if (useWalletStore.getState().walletName !== name) return;
+            requestWalletRefresh(true);
+            if (useUiStore.getState().activeTab !== "wallet") {
+              void refreshWalletBalances(name).catch((error) =>
+                console.error("Failed to refresh recovered balances:", error)
+              );
+            }
+          }}
+        />
+
         <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
           <div className="relative min-h-full p-4 sm:p-6">
           {activeTab === "dashboard" && <Dashboard />}
@@ -1319,13 +1338,6 @@ function AppContent() {
           </div>
         </div>
       </main>
-
-      {/* Standalone wallet recovery dialog (native File menu) */}
-      <WalletRecoveryModal
-        open={recoveryOpen}
-        onClose={() => setRecoveryOpen(false)}
-        onRecovered={() => requestWalletRefresh(true)}
-      />
 
       <TourOverlay />
     </div>

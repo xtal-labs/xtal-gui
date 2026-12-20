@@ -6,6 +6,10 @@ import { useWalletStore } from "./walletStore";
 
 const stores = { wallet: useWalletStore, validator: useValidatorStore };
 let chainRevision = 0;
+// A slow query started during recovery can return after the refreshed page.
+// Compare completed reads so frequent block updates can't starve a large wallet.
+let nextRead = 0;
+const lastApplied = { wallet: 0, validator: 0 };
 
 // A query started on the disconnected branch can finish after the new page,
 // even if its original panel has since been unmounted.
@@ -34,6 +38,7 @@ export async function loadTransactionPage(
   filters: { address?: string; txTypeFilter?: string }
 ) {
   const revision = chainRevision;
+  const read = ++nextRead;
   const store = stores[surface];
   const { walletName } = store.getState();
   let page = normalizePage(requestedPage);
@@ -45,7 +50,8 @@ export async function loadTransactionPage(
       offset: getPageOffset(page),
     });
     const current = store.getState();
-    if (revision !== chainRevision || !current.isLoaded || current.walletName !== walletName) {
+    if (read < lastApplied[surface] || revision !== chainRevision ||
+        !current.isLoaded || current.walletName !== walletName) {
       return;
     }
 
@@ -56,6 +62,7 @@ export async function loadTransactionPage(
       page = lastPage;
       continue;
     }
+    lastApplied[surface] = read;
     current.setTransactionPage(page, result.transactions, result.totalCount);
     return page;
   }
