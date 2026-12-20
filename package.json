@@ -1,7 +1,7 @@
 {
   "name": "crystal-gui",
   "private": true,
-  "version": "1.0.0-rc.2",
+  "version": "1.0.0-rc.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -44,7 +44,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/cli": "^2.12.4",
+    "@tauri-apps/cli": "2.13.1",
     "@types/bs58": "^4.0.4",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
