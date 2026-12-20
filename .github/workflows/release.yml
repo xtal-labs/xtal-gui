@@ -66,7 +66,8 @@ jobs:
               tag_name: tag,
               name: tag,
               body,
-              draft: true
+              draft: true,
+              prerelease: tag.split('+')[0].includes('-')
             });
 
             return release.id;
@@ -116,12 +117,24 @@ jobs:
       - name: Configure git auth
         run: git config --global url."https://x-access-token:${{ secrets.ORG_PAT }}@github.com/".insteadOf "https://github.com/"
 
-      - name: Use the xtal 0.9.10 backend revision (CI only; local dev keeps the sibling `path = ".."`)
+      - name: Pin the bundled xtal backend for release builds
+        shell: bash
+        env:
+          XTAL_REV: d67265cd277195f9c714b077d1e2525663304564
+        run: |
+          sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "'"$XTAL_REV"'" }#' Cargo.toml
+          rm -f Cargo.toml.bak
+          grep -Fq "rev = \"$XTAL_REV\"" Cargo.toml
+
+      # WiX needs a numeric product version. Keep RCs between 0.9.x and
+      # stable 1.0.0 for upgrades. The app and filenames retain their SemVer.
+      - name: Set the MSI product version for 1.0 release candidates
+        if: runner.os == 'Windows' && startsWith(github.ref_name, 'v1.0.0-rc.')
         shell: bash
         run: |
-          sed -i.bak -E 's#^xtal = \{ path = "\.\." \}#xtal = { git = "https://github.com/xtal-labs/xtal.git", rev = "1a49a398de583f24107d6b4e935b7e976eecfa86" }#' Cargo.toml
-          rm -f Cargo.toml.bak
-          grep -q 'rev = "1a49a398de583f24107d6b4e935b7e976eecfa86"' Cargo.toml  # fail fast if the rewrite missed
+          rc="${GITHUB_REF_NAME#v1.0.0-rc.}"
+          [[ "$rc" =~ ^[0-9]+$ ]]
+          printf '{"bundle":{"windows":{"wix":{"version":"0.99.%s"}}}}\n' "$rc" > tauri.windows.conf.json
 
       - name: Install Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0

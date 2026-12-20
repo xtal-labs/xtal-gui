@@ -4,74 +4,34 @@ _Released {{DATE}}_
 
 ---
 
-## ✨ What's Changed
+## Crystal 1.0 release candidate
 
-### Bundled backend: xtal 0.9.10
+This prerelease is for coordinated testing. Back up your wallet and data
+directory with Crystal closed before upgrading. If you are upgrading from
+0.9.9 or earlier, the new RocksDB format requires restoring your backup
+before going back to the old version.
 
-The desktop app embeds the node library, so the backend changes below also
-apply when synchronizing and mining through Crystal's GUI.
+### What to test
 
-- The bundled RocksDB engine moves from 8.10.0 to 11.8.1. If you may need
-  to downgrade, stop the node and back up its data directory before upgrading.
-  Older releases cannot read the new table format. Restore the backup before
-  running an older release.
+- **Mining** — Start and stop mining. The toggle stays steady while the
+  node responds, and the last session's counters remain visible after stopping.
+- **Wallet history** — Wallet and validator views use the same chain data
+  for confirmations and refresh when the chain reorganizes.
+- **Transaction processing** — A stem can carry transactions in multiple
+  fruits. Check the transaction receipts for distinct fruit hashes in the same
+  stem, then check that the transactions finalize in a leaf.
+- **Intel Macs** — The desktop interface includes compatibility fixes for
+  older WebKit versions. Check the wallet, mining controls and charts.
 
-#### Fee-based fruit selection and spend admission arbitration
+### Compatibility
 
-- Miner stem template selection drops the floating-point hybrid score for an
-  exact integer fee-bid ordering: intrinsic gas priced at the effective gas
-  price, full gas-limit prepayment required for calls and deploys, and sender
-  balances checked against outgoing XTAL including earlier picks.
-- A CAGE deposit in a floating fruit now claims its outpoint in the fruit
-  store, and admission is arbitrated in both directions: a UTXO-based leaf
-  spend is rejected while an owner-authorized deposit still holds the claim,
-  and a fruit whose claimed output is already owned by a pooled spend or
-  already consumed is refused. Each claim is revalidated against the live
-  UTXO's script rather than trusted from the fruit signature. One
-  spend-admission guard serializes competing admissions, so a race admits
-  exactly one side.
-- Leaf commit drains the committed undo set through the new conflict eviction
-  before a miner can sample that parent. Abandoned deposit transactions
-  return to the pool; genuinely consumed ones do not.
+The bundled node checks that a sender can cover the full gas budget and value
+at each transaction's turn. An underfunded transaction invalidates the stem.
+Older nodes may disagree with this decision. Coordinate the upgrade with
+other miners and validators before testing.
 
-#### Prepaid cross-shard gas settles from admission to expiry
-
-- Transfers now pay intrinsic gas for their payload at admission, before the
-  sender's nonce advances; calls and transfers with a gas limit below
-  intrinsic fail at the pool and the builder. Storage-deletion refunds are
-  capped on committed local work only.
-- At the first leaf of epoch E+3, undelivered messages emitted in E are
-  refunded to their origin caller on that branch.
-- A fruit whose receipts exceed its fuel budget invalidates the whole carrier
-  stem. Sponsored calls keep a zero price, cannot emit prepaid messages, and
-  must be carried by their contract's host shard.
-
-#### A transaction leaves the mempool only when a stem runs it
-
-- Transactions now stay pooled until a stem confirms them, fixing the stall
-  where a racing fruit's stem ran some of a fruit's transactions first and
-  every later transaction queued on the gap. The fruit-death path hands back
-  what an orphaned stem ran.
-
-#### Miner, chain and network performance
-
-- Miners cache parent-bound fruit samples and execute candidates in nonce
-  order, filling each type slot from executable candidates.
-- The severed-anchor sweep is bounded to live epochs.
-- Floating fruits are tracked separately from stem carrier batches, with
-  sender nonce reservations reconciled as the canonical chain connects or
-  rolls back.
-- Missing carrier fruits are recovered before switching forks; seed dedupe
-  and connection hygiene tighten peering.
-
-### Release packaging
-
-- Desktop and frontend versions are aligned at **0.9.10**. The release builds
-  against the pinned xtal 0.9.10 backend revision containing these fixes.
-- Restart the updated app to use the corrected fee, gas and mempool behavior.
-- No new activation epoch: the settlement and selection rules take effect as
-  each node upgrades, so operators should upgrade miners and validators in a
-  coordinated manner.
+The Windows MSI uses product version `0.99.1` for upgrade ordering.
+The application reports `1.0.0-rc.1`.
 
 ---
 
