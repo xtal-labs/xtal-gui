@@ -23,32 +23,33 @@ before going back to the old version.
 - **Intel Macs** — The desktop interface includes compatibility fixes for
   older WebKit versions. Check the wallet, mining controls and charts.
 
-### Wallet improvements
+### Changes since 1.0.0-rc.4
 
-The bundled backend ships these wallet fixes since 1.0.0-rc.3:
-
-- **Per-wallet gap limits** — every wallet picks a randomized address gap
-  (256–768) at creation, shared across its mining, receiving and VM pools,
-  and mining keys are no longer recycled when one goes missing.
-- **Unlock refills every pool** — unlocking now replenishes the mining,
-  receiving and VM address pools; previously only mining keys were topped
-  up and the other pools could run dry while the wallet stayed unlocked.
-- **View-only after signer expiry** — a wallet keeps working in view-only
-  mode between signer expiry and the auto-lock task, and a delayed poll can
-  no longer extend the unlock window.
-- **VM transaction epochs** — VM transaction lookups resolve the epoch from
-  the finalizing segment's carrier, fixing history lookups at epoch
-  boundaries.
+- **Payments to P2SH addresses** — sends now pay the script-hash address you
+  entered. Earlier builds paid a key hash instead, which made those coins
+  unspendable. VM transfers to P2SH addresses are refused.
+- **Balances** — available, immature and total balances cover confirmed coins
+  only. Pending payments and change are shown separately and cannot be
+  spent until a leaf confirms them.
+- **Validator stake card** — pending stake shows everything staked that
+  consensus does not count yet. Locked unstakes appear under Immature.
+- **Wallet recovery** — recovery shows progress and keeps running when you
+  close its window. A reorg during a scan no longer skips blocks.
+- **Console** — the command field keeps its focus and your unsent draft.
+- **Node** — a restarted node fetches the open stems it is missing from its
+  first ready peer. Block and transaction relay copes better with busy nodes.
 
 ### Compatibility
 
 The bundled node checks that a sender can cover the full gas budget and value
 at each transaction's turn. An underfunded transaction invalidates the stem.
-Older nodes may disagree with this decision. Coordinate the upgrade with
-other miners and validators before testing.
+A stem carrying a fruit with an unknown anchor is also invalid, and branches
+are now compared by the total work recorded for each tip. Older nodes may
+disagree with these decisions. Coordinate the upgrade with other miners and
+validators before testing.
 
-The Windows MSI uses product version `0.99.4` for upgrade ordering.
-The application reports `1.0.0-rc.4`.
+The Windows MSI uses product version `0.99.5` for upgrade ordering.
+The application reports `1.0.0-rc.5`.
 
 ---
 
