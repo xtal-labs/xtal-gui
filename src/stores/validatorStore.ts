@@ -35,13 +35,12 @@ interface ValidatorState {
   address: string | null;
   walletName: string | null;
   withdrawableStake: string;
-  matureStake: string;
   pendingStake: string;
   effectiveStake: string;
   availableBalance: string; // UTXO balance (unstaked)
   totalStake: string;       // Mature + pending, as computed by the backend
   pendingUnstake: string;   // Pending unstake (locked)
-  immatureBalance: string;  // Immature coinbase/withdrawal + unconfirmed incoming
+  immatureBalance: string;  // Immature coinbase/withdrawal outputs
   sponsoredStake: SponsoredStakeEntry[]; // Stake on non-canonical contracts, per contract
   totalFruitsProduced: number;
 
@@ -109,7 +108,6 @@ const initialState = {
   address: null as string | null,
   walletName: null as string | null,
   withdrawableStake: "0",
-  matureStake: "0",
   pendingStake: "0",
   effectiveStake: "0",
   availableBalance: "0",
@@ -153,7 +151,6 @@ export const useValidatorStore = create<ValidatorState>((set) => ({
         : {
             isRunning: false,
             withdrawableStake: "0",
-            matureStake: "0",
             pendingStake: "0",
             effectiveStake: "0",
             availableBalance: "0",
@@ -189,7 +186,6 @@ export const useValidatorStore = create<ValidatorState>((set) => ({
     set({
       availableBalance,
       withdrawableStake,
-      matureStake: withdrawableStake,
       pendingStake,
       totalStake,
       pendingUnstake,

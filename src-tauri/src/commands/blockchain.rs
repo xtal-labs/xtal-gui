@@ -32,7 +32,7 @@ use xtal::transaction::Transaction;
 use crate::commands::tx_detail_utils::extract_transaction_details;
 use crate::commands::wallet::{
     build_transaction_detail_response, find_transaction_in_block_or_fruits, leaf_confirmations,
-    resolve_transaction_context, transaction_leaf_height, MaturityStatus, TransactionDetail,
+    resolve_transaction_context, transaction_leaf_height, TransactionDetail,
     TransactionDetailParts, TransactionReceiptDetail,
 };
 use crate::state::AppState;
@@ -240,10 +240,6 @@ fn tx_type_label(tx: &Transaction) -> &'static str {
         Transaction::AccountTransfer(_) => "account_transfer",
         Transaction::VmWithdrawal(_) => "vm_withdrawal",
     }
-}
-
-fn tx_type_has_maturity(tx_type: &str) -> bool {
-    matches!(tx_type, "coinbase" | "vm_withdrawal")
 }
 
 fn tx_total_output(tx: &Transaction) -> u64 {
@@ -781,20 +777,6 @@ pub async fn get_transaction_detail_explorer(
     let details =
         extract_transaction_details(&tx, blockchain, is_pending, 0, None, raw_receipt.as_ref())?;
 
-    let maturity_status = match leaf_height_opt {
-        Some(creation_height) if tx_type_has_maturity(&details.tx_type) => {
-            let age = current_leaf_height.saturating_sub(creation_height);
-            let blocks_remaining = COINBASE_MATURITY.saturating_sub(age);
-            Some(MaturityStatus {
-                is_immature: blocks_remaining > 0,
-                blocks_until_mature: blocks_remaining,
-                kind: Some(details.tx_type.clone()),
-                phase: Some("locked".to_string()),
-            })
-        }
-        _ => None,
-    };
-
     Ok(Some(build_transaction_detail_response(
         TransactionDetailParts {
             txid: txid_hex,
@@ -808,7 +790,6 @@ pub async fn get_transaction_detail_explorer(
             execution_status,
             raw_receipt: raw_receipt.as_ref(),
             receipt,
-            maturity_status,
         },
     )))
 }

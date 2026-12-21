@@ -166,7 +166,11 @@ export function VmSendModal({ isOpen, onClose, maxBalance, fromAddress }: VmSend
   }, [isOpen]);
 
   // Parse recipient address (supports 0x-hex, raw hex, and Base58 formats)
-  const parsedAddress = parseAddressInput(recipient);
+  // VM accounts are controlled by a key, so a script hash has no one to
+  // spend from it.
+  const parsedInput = parseAddressInput(recipient);
+  const isScriptHash = parsedInput?.kind === "p2sh";
+  const parsedAddress = isScriptHash ? null : parsedInput;
   const recipientPkh = parsedAddress?.pkh ?? "";
   const recipientDisplay = parsedAddress
     ? formatVmAddress(parsedAddress.pkh)
@@ -429,7 +433,9 @@ export function VmSendModal({ isOpen, onClose, maxBalance, fromAddress }: VmSend
                 {recipient && parsedAddress === null && (
                   <p className="text-xs text-destructive flex items-center gap-1">
                     <AlertCircle className="h-3 w-3" />
-                    Invalid address format
+                    {isScriptHash
+                      ? "Script-hash (P2SH) addresses cannot receive VM transfers"
+                      : "Invalid address format"}
                   </p>
                 )}
               </div>

@@ -134,10 +134,14 @@ export function SendModal({ isOpen, onClose, maxBalance, fromAddress }: SendModa
 
   // Parse recipient address (supports both Base58 and hex formats)
   const parsedAddress = parseAddressInput(recipient);
-  const recipientPkh = parsedAddress?.pkh ?? "";
-  const recipientDisplay = parsedAddress
-    ? hexToBase58Address(parsedAddress.pkh) ?? recipient.trim()
-    : recipient.trim();
+  // The backend gets the address as typed: its version byte says whether to
+  // pay a key hash or a script hash.
+  const recipientAddress = parsedAddress ? recipient.trim() : "";
+  // Base58 is shown as typed; hex is shown as the P2PKH address it pays.
+  const recipientDisplay =
+    parsedAddress && parsedAddress.format !== "base58"
+      ? hexToBase58Address(parsedAddress.pkh) ?? recipient.trim()
+      : recipient.trim();
 
   useEffect(() => {
     if (
@@ -154,7 +158,7 @@ export function SendModal({ isOpen, onClose, maxBalance, fromAddress }: SendModa
     }
 
     let isCurrent = true;
-    const estimateRecipient = recipientPkh || ESTIMATE_RECIPIENT_HEX;
+    const estimateRecipient = recipientAddress || ESTIMATE_RECIPIENT_HEX;
 
     setIsFeeEstimating(true);
     setFeeEstimateError(null);
@@ -187,7 +191,7 @@ export function SendModal({ isOpen, onClose, maxBalance, fromAddress }: SendModa
       isCurrent = false;
       window.clearTimeout(timer);
     };
-  }, [isOpen, amountShards, amountError, customFeeRateError, feeRate, recipientPkh, fromAddress]);
+  }, [isOpen, amountShards, amountError, customFeeRateError, feeRate, recipientAddress, fromAddress]);
 
   // Keep the amount pinned to the latest max while in max-send mode. The fee effect
   // re-runs on feeRate changes, so switching tier re-solves the max automatically.
@@ -225,7 +229,7 @@ export function SendModal({ isOpen, onClose, maxBalance, fromAddress }: SendModa
 
     try {
       const result = await tauriCommand<SendResult>("send_transaction", {
-        toAddress: recipientPkh, // Always send hex PKH to backend
+        toAddress: recipientAddress,
         amount: parsedAmountShards,
         feeRate: feeRate,
         password: password,
@@ -396,7 +400,7 @@ export function SendModal({ isOpen, onClose, maxBalance, fromAddress }: SendModa
                         const est = await tauriCommand<SendFeeEstimate>(
                           "estimate_send_transaction_fee",
                           {
-                            toAddress: recipientPkh || ESTIMATE_RECIPIENT_HEX,
+                            toAddress: recipientAddress || ESTIMATE_RECIPIENT_HEX,
                             amount: (amountShards > 0n ? amountShards : 1n).toString(),
                             feeRate,
                             fromAddress,

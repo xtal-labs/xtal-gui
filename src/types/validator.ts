@@ -115,13 +115,11 @@ export interface SponsoredStakeEntry {
 export interface ValidatorBalanceInfo {
   validatorAddress: string;
   availableBalance: string;  // UTXO balance (unstaked, available to stake)
-  withdrawableStake?: string; // Staked XTAL available to unstake
-  matureStake: string;       // Backward-compatible alias for withdrawableStake
+  withdrawableStake: string; // Staked XTAL available to unstake
   pendingStake: string;      // Immature stake not yet effective
-  totalStake: string;        // Mature + pending stake
+  totalStake: string;        // Stake on every contract, mature + pending
   pendingUnstake: string;    // Pending unstake (locked)
-  immatureBalance: string;   // Non-stake immature balance + unconfirmed incoming
-  totalValue: string;        // Sum of all
+  immatureBalance: string;   // Confirmed non-stake outputs not spendable yet
   /** Stake on contracts other than the canonical staking contract (never in withdrawableStake). */
   sponsoredStake: SponsoredStakeEntry[];
 }

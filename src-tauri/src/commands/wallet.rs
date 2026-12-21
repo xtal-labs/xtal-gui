@@ -28,11 +28,10 @@ use xtal::node::services::Services;
 use xtal::script::{
     extract_address_from_script, extract_pkh_from_script, parse_stake_or_unstake_script, TimeLock,
 };
-use xtal::storage::types::UtxoEntry;
 use xtal::transaction::builders::MIN_CALL_GAS;
 use xtal::transaction::receipt::{BlockReceipts, StoredReceipt, TransactionReceipt};
 use xtal::transaction::{
-    ContractCallTransaction, CurrencyType, Transaction, TxOut, MAX_GAS_LIMIT, MIN_GAS_PRICE,
+    ContractCallTransaction, CurrencyType, Transaction, MAX_GAS_LIMIT, MIN_GAS_PRICE,
 };
 use xtal::vm::abi::{cage_abi, ParamType};
 use xtal::vm::cage_contract::CAGE_CONTRACT_ADDRESS;
@@ -68,7 +67,7 @@ pub struct WalletBalance {
     pub pending: Shards,
     /// Immature coinbase/withdrawal rewards (not yet spendable)
     pub immature: Shards,
-    /// Projected wallet-owned UTXO total after live mempool transactions settle
+    /// Confirmed wallet-owned UTXO holdings; pending is not part of it
     pub total: Shards,
     pub currency: String,
 }
@@ -175,21 +174,6 @@ pub struct SendFeeEstimate {
     pub max_sendable: Shards,
 }
 
-/// Maturity status for coinbase/withdrawal transactions
-#[derive(Debug, Clone, Serialize)]
-pub struct MaturityStatus {
-    /// Whether this transaction output is still immature
-    pub is_immature: bool,
-    /// Number of leaf blocks until maturity (0 if mature)
-    pub blocks_until_mature: u64,
-    /// Semantic source of the maturity constraint
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// Display phase for non-countdown states such as epoch refresh
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-}
-
 /// Transaction summary for list view
 #[derive(Debug, Clone, Serialize)]
 pub struct TransactionSummary {
@@ -200,12 +184,6 @@ pub struct TransactionSummary {
     pub timestamp: u64,
     pub tx_type: String,
     pub execution_status: Option<String>,
-    /// Maturity status for coinbase/withdrawal transactions
-    pub maturity_status: Option<MaturityStatus>,
-}
-
-fn tx_type_has_maturity(tx_type: &str) -> bool {
-    matches!(tx_type, "coinbase" | "vm_withdrawal")
 }
 
 fn transaction_matches_history_filter(
@@ -225,152 +203,6 @@ fn transaction_matches_history_filter(
         "vm_withdrawals" => Ok(tx.tx_type == "vm_withdrawal"),
         other => Err(format!("Unsupported transaction type filter: {}", other)),
     }
-}
-
-fn maturity_status(kind: &str, phase: &str, blocks_until_mature: u64) -> MaturityStatus {
-    MaturityStatus {
-        is_immature: phase == "locked" && blocks_until_mature > 0,
-        blocks_until_mature,
-        kind: Some(kind.to_string()),
-        phase: Some(phase.to_string()),
-    }
-}
-
-fn combine_maturity_status(
-    current: Option<MaturityStatus>,
-    candidate: Option<MaturityStatus>,
-) -> Option<MaturityStatus> {
-    match (current, candidate) {
-        (None, next) => next,
-        (Some(existing), None) => Some(existing),
-        (Some(existing), Some(next)) => {
-            if next.is_immature && !existing.is_immature {
-                Some(next)
-            } else if existing.is_immature && !next.is_immature {
-                Some(existing)
-            } else if next.blocks_until_mature > existing.blocks_until_mature {
-                Some(next)
-            } else {
-                Some(existing)
-            }
-        }
-    }
-}
-
-fn next_epoch_refresh_remaining(eligible_height: u64, current_leaf_height: u64) -> u64 {
-    let leaves_per_epoch = xtal::blockchain::constants::LEAVES_PER_EPOCH;
-    if leaves_per_epoch == 0 {
-        return 0;
-    }
-
-    let refresh_height = if eligible_height.is_multiple_of(leaves_per_epoch) {
-        eligible_height
-    } else {
-        ((eligible_height / leaves_per_epoch) + 1) * leaves_per_epoch
-    };
-    refresh_height.saturating_sub(current_leaf_height)
-}
-
-fn maturity_status_for_utxo(utxo: &UtxoData, current_leaf_height: u64) -> Option<MaturityStatus> {
-    if utxo.is_coinbase {
-        let age = current_leaf_height.saturating_sub(utxo.creation_height);
-        let remaining = COINBASE_MATURITY.saturating_sub(age);
-        return Some(maturity_status("coinbase", "locked", remaining));
-    }
-
-    if utxo.is_withdrawal {
-        let age = current_leaf_height.saturating_sub(utxo.creation_height);
-        let remaining = COINBASE_MATURITY.saturating_sub(age);
-        return Some(maturity_status("vm_withdrawal", "locked", remaining));
-    }
-
-    let info = parse_stake_or_unstake_script(&utxo.output.script_pubkey)?;
-    let remaining = info
-        .lock
-        .blocks_remaining(utxo.creation_height, current_leaf_height);
-    if remaining > 0 {
-        let kind = if info.is_stake {
-            "stake_activation"
-        } else {
-            "unstake_release"
-        };
-        return Some(maturity_status(kind, "locked", remaining));
-    }
-
-    if info.is_stake {
-        let eligible_height = match info.lock {
-            TimeLock::Relative(lock) => utxo.creation_height.saturating_add(lock),
-            TimeLock::Absolute(height) => height,
-            TimeLock::None => utxo.creation_height,
-        };
-        let epoch_remaining = next_epoch_refresh_remaining(eligible_height, current_leaf_height);
-        if epoch_remaining > 0 {
-            return Some(maturity_status(
-                "stake_activation",
-                "awaiting_epoch",
-                epoch_remaining,
-            ));
-        }
-    }
-
-    None
-}
-
-fn utxo_belongs_to_pkhs(utxo: &UtxoData, wallet_pkhs: &HashSet<[u8; 20]>) -> bool {
-    extract_pkh_from_script(&utxo.output.script_pubkey)
-        .map(|pkh| wallet_pkhs.contains(&pkh))
-        .unwrap_or_else(|| {
-            parse_stake_or_unstake_script(&utxo.output.script_pubkey)
-                .map(|info| wallet_pkhs.contains(&info.owner))
-                .unwrap_or(false)
-        })
-}
-
-/// Build interface-level `UtxoData` from a storage `UtxoEntry` point-read —
-/// the same mapping the chain's batch UTXO query performs.
-fn utxo_data_from_entry(tx_id: [u8; 32], output_index: u16, entry: UtxoEntry) -> UtxoData {
-    UtxoData {
-        outpoint: (tx_id, output_index),
-        output: TxOut {
-            amount: entry.amount,
-            currency: entry.currency,
-            script_pubkey: entry.script_pubkey,
-        },
-        creation_height: entry.creation_height,
-        is_coinbase: entry.is_coinbase,
-        is_withdrawal: entry.is_withdrawal,
-        is_staking: entry.is_staking,
-    }
-}
-
-fn maturity_status_for_txid(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-    current_leaf_height: u64,
-    wallet_pkhs: Option<&HashSet<[u8; 20]>>,
-) -> Option<MaturityStatus> {
-    let mut status = None;
-    for index in 0u16..u16::MAX {
-        match blockchain.get_utxo(txid, index) {
-            Ok(Some(entry)) => {
-                let utxo = utxo_data_from_entry(*txid, index, entry);
-                if wallet_pkhs
-                    .map(|pkhs| !utxo_belongs_to_pkhs(&utxo, pkhs))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                status = combine_maturity_status(
-                    status,
-                    maturity_status_for_utxo(&utxo, current_leaf_height),
-                );
-            }
-            Ok(None) if index > 64 => break,
-            Ok(None) => continue,
-            Err(_) => break,
-        }
-    }
-    status
 }
 
 /// Paginated transaction history response
@@ -886,7 +718,6 @@ pub struct UTXODetail {
     pub total_input: Shards,
     pub total_output: Shards,
     pub net_amount: SignedShards,
-    pub maturity_status: Option<MaturityStatus>,
     pub bridge: Option<UTXOBridgeDetail>,
 }
 
@@ -1523,72 +1354,30 @@ async fn wallet_read<T: Send + 'static>(
     .map_err(|e| format!("Wallet read failed: {e}"))?
 }
 
-/// Project confirmed wallet rows through the mempool. A pending send consumes
-/// its inputs immediately and its unspent change appears in pending.
+/// Every figure is the wallet library's: it accounts for reservations,
+/// active-stem spends and maturity, and reports pending as display-only. A
+/// pending payment or change output cannot fund another payment until its
+/// leaf lands, so pending is never part of `total`.
 #[tauri::command]
 pub async fn get_wallet_balance(state: State<'_, AppState>) -> Result<WalletBalance, String> {
     wallet_read(&state, |services| {
         let wallet = loaded_wallet_from_services(services)?;
-        let snapshot = wallet
-            .balance_snapshot(services.blockchain().as_ref())
-            .map_err(|e| e.to_string())?;
-        let spend_pkhs = wallet.spend_candidate_pkhs().map_err(|e| e.to_string())?;
         let mempool = services.mempool();
-        let pending_transactions = mempool.get_transactions_with_hashes();
-        let spent_outpoints = mempool.spent_outpoints();
-        let totals = snapshot.projected_balance(&spend_pkhs, &spent_outpoints);
-        let pending = pending_wallet_output_total(
-            pending_transactions
-                .iter()
-                .map(|(tx, txid)| (tx.as_ref(), *txid)),
-            &snapshot.owned,
-            &spent_outpoints,
-        );
-        let projected_total = totals
-            .total
-            .saturating_sub(totals.pending_spent)
-            .saturating_add(pending);
+        let coins = wallet
+            .available_balance(services.blockchain().as_ref(), mempool.as_ref())
+            .map_err(|e| e.to_string())?;
+        let pending = wallet
+            .pending_balance(mempool.as_ref())
+            .map_err(|e| e.to_string())?;
         Ok(WalletBalance {
-            confirmed: totals.confirmed.into(),
+            confirmed: coins.available().into(),
             pending: pending.into(),
-            immature: totals.immature.into(),
-            total: projected_total.into(),
+            immature: coins.immature.into(),
+            total: coins.total.into(),
             currency: "XTAL".to_string(),
         })
     })
     .await
-}
-
-/// Sum wallet-owned XTAL outputs that exist only in the mempool. Outputs
-/// already consumed by another mempool transaction are excluded so chained
-/// transactions expose only their latest unspent wallet-owned value.
-fn pending_wallet_output_total<'a>(
-    transactions: impl IntoIterator<Item = (&'a Transaction, [u8; 32])>,
-    wallet_pkhs: &HashSet<[u8; 20]>,
-    spent_outpoints: &HashSet<([u8; 32], u16)>,
-) -> u64 {
-    transactions
-        .into_iter()
-        .flat_map(|(tx, txid)| {
-            tx.utxo_outputs()
-                .into_iter()
-                .enumerate()
-                .filter_map(move |(index, output)| {
-                    let output_index = u16::try_from(index).ok()?;
-                    if output.currency != CurrencyType::XTAL
-                        || spent_outpoints.contains(&(txid, output_index))
-                    {
-                        return None;
-                    }
-                    Some(output)
-                })
-        })
-        .filter(|output| {
-            extract_address_from_script(&output.script_pubkey)
-                .map(|pkh| wallet_pkhs.contains(&pkh))
-                .unwrap_or(false)
-        })
-        .fold(0u64, |total, output| total.saturating_add(output.amount))
 }
 
 /// Individual UTXO information for the deposit picker
@@ -1664,7 +1453,7 @@ fn read_unspent_outputs(services: &Services) -> Result<Vec<WalletUtxo>, String> 
                     false,
                     Some("reserved by a pending transaction or deposit".to_string()),
                 )
-            } else if utxo.output.currency != xtal::transaction::CurrencyType::XTAL {
+            } else if utxo.output.currency != CurrencyType::XTAL {
                 (false, Some("not XTAL".to_string()))
             } else if utxo.is_staking {
                 (false, Some("staking".to_string()))
@@ -2079,17 +1868,10 @@ fn attach_address_balances(
 // Transaction Operations
 // =============================================================================
 
-fn parse_send_recipient(to_address: &str) -> Result<[u8; 20], String> {
-    let recipient_bytes = hex::decode(to_address)
-        .map_err(|_| "Invalid address format: must be hex encoded".to_string())?;
-
-    if recipient_bytes.len() != 20 {
-        return Err("Invalid address: must be 20 bytes (40 hex characters)".to_string());
-    }
-
-    let mut recipient = [0u8; 20];
-    recipient.copy_from_slice(&recipient_bytes);
-    Ok(recipient)
+/// The recipient of a wallet send. The address keeps its kind, so a P2SH
+/// address is paid with a P2SH output.
+fn send_recipient(to_address: &str, amount: u64) -> Result<TransferRecipient, String> {
+    TransferRecipient::from_address(to_address, amount).map_err(|e| e.to_string())
 }
 
 /// `fee` is an absolute amount in shards; `fee_rate` is a per-byte rate.
@@ -2143,11 +1925,10 @@ pub async fn estimate_send_transaction_fee(
         .wallet
         .as_ref()
         .ok_or("Wallet manager not available")?;
-    let recipient = parse_send_recipient(&to_address)?;
+    let recipient = send_recipient(&to_address, amount.get())?;
 
     let request = with_utxo_source(
-        TransferRequest::new(vec![TransferRecipient::p2pkh(recipient, amount.get())])
-            .with_fee(FeeStrategy::PerByte(fee_rate)),
+        TransferRequest::new(vec![recipient]).with_fee(FeeStrategy::PerByte(fee_rate)),
         from_address.as_deref(),
     )?;
     let blockchain = state.services.blockchain();
@@ -2194,15 +1975,14 @@ pub async fn send_transaction(
         .unlock_wallet(&password, Some(Duration::from_secs(30)))
         .map_err(|e| format!("Invalid password: {}", e))?;
 
-    let recipient = parse_send_recipient(&to_address)?;
+    let recipient = send_recipient(&to_address, amount.get())?;
 
     // Determine fee strategy. `fee` is kept for compatibility, while the GUI
     // now sends a per-byte rate so the builder can price by selected UTXO size.
     let fee_strategy = fee_strategy_from_request(fee, fee_rate)?;
 
     let request = with_utxo_source(
-        TransferRequest::new(vec![TransferRecipient::p2pkh(recipient, amount.get())])
-            .with_fee(fee_strategy),
+        TransferRequest::new(vec![recipient]).with_fee(fee_strategy),
         from_address.as_deref(),
     )?;
     let blockchain = state.services.blockchain();
@@ -2443,10 +2223,9 @@ fn utxo_record_summary(
     inclusion: Option<&UtxoInclusion>,
     in_mempool: bool,
     wallet_pkhs: &HashSet<[u8; 20]>,
-    maturity: Option<MaturityStatus>,
 ) -> Option<TransactionSummary> {
     let outgoing = record.is_outgoing();
-    let (confirmations, timestamp, maturity_status) = match inclusion {
+    let (confirmations, timestamp) = match inclusion {
         Some(included) => {
             if !outgoing {
                 let (received, spent) =
@@ -2455,22 +2234,9 @@ fn utxo_record_summary(
                     return None;
                 }
             }
-            let kind = record.tx_type.as_str();
-            let status = if tx_type_has_maturity(kind) {
-                let age = u64::from(included.confirmations - 1);
-                Some(maturity_status(
-                    kind,
-                    "locked",
-                    COINBASE_MATURITY.saturating_sub(age),
-                ))
-            } else {
-                maturity
-            };
-            (included.confirmations, included.timestamp, status)
+            (included.confirmations, included.timestamp)
         }
-        None if outgoing && (record.is_pending() || in_mempool) => {
-            (0, record.created_at as u64, None)
-        }
+        None if outgoing && (record.is_pending() || in_mempool) => (0, record.created_at as u64),
         // Live pending receives are collected from the mempool below.
         None => return None,
     };
@@ -2483,7 +2249,6 @@ fn utxo_record_summary(
         timestamp,
         tx_type: record.tx_type.as_str().to_string(),
         execution_status: record.execution_status.map(|s| s.as_str().to_string()),
-        maturity_status,
     })
 }
 
@@ -2572,22 +2337,11 @@ fn read_transaction_history(
     // The wallet page uses the same indexed outputs as its balance. Keep
     // live lookups for independent address and validator queries. Spent
     // transactions and branch membership still resolve from the leaf.
-    struct CollectedUtxoTx {
-        creation_height: u64,
-        maturity_status: Option<MaturityStatus>,
-    }
     let mut collected_utxos = HashMap::new();
     let mut collect_output = |utxo: UtxoData| {
-        let entry = collected_utxos
+        collected_utxos
             .entry(utxo.outpoint.0)
-            .or_insert(CollectedUtxoTx {
-                creation_height: utxo.creation_height,
-                maturity_status: None,
-            });
-        entry.maturity_status = combine_maturity_status(
-            entry.maturity_status.take(),
-            maturity_status_for_utxo(&utxo, current_leaf_height),
-        );
+            .or_insert(utxo.creation_height);
     };
     if let (Some(db), Some(id), None) = (&wallet_db_ref, &query_wallet_id, &address) {
         let queries = WalletQueries::new(db.connection()).for_wallet(id);
@@ -2627,12 +2381,8 @@ fn read_transaction_history(
                 }
 
                 let live = collected_utxos.get(&record.txid);
-                let inclusion = record_utxo_inclusion(
-                    blockchain,
-                    &record,
-                    current_leaf_height,
-                    live.map(|entry| entry.creation_height),
-                );
+                let inclusion =
+                    record_utxo_inclusion(blockchain, &record, current_leaf_height, live.copied());
                 let in_mempool =
                     inclusion.is_none() && mempool.get_transaction_by_hash(&record.txid).is_some();
                 if let Some(included) = &inclusion {
@@ -2651,13 +2401,9 @@ fn read_transaction_history(
                         }
                     }
                 }
-                if let Some(summary) = utxo_record_summary(
-                    &record,
-                    inclusion.as_ref(),
-                    in_mempool,
-                    &wallet_pkhs,
-                    live.and_then(|entry| entry.maturity_status.clone()),
-                ) {
+                if let Some(summary) =
+                    utxo_record_summary(&record, inclusion.as_ref(), in_mempool, &wallet_pkhs)
+                {
                     seen_txids.insert(record.txid);
                     transactions.push(summary);
                 }
@@ -2776,7 +2522,6 @@ fn read_transaction_history(
                 timestamp: now,
                 tx_type: "receive".to_string(),
                 execution_status: None,
-                maturity_status: None,
             });
 
             if let (Some(db), Some(wallet_id)) = (wallet_db_ref.as_ref(), query_wallet_id.as_ref())
@@ -2838,14 +2583,14 @@ fn read_transaction_history(
     }
 
     // Discover live wallet outputs that sync hasn't recorded yet.
-    for (tx_id, info) in &collected_utxos {
+    for (tx_id, creation_height) in &collected_utxos {
         if seen_txids.contains(tx_id) {
             continue;
         }
         // This scan can straddle a branch switch. Apply the same membership
         // check before displaying or persisting a newly discovered output.
         let Some(included) =
-            find_utxo_inclusion(tx_id, current_leaf_height, [info.creation_height], |h| {
+            find_utxo_inclusion(tx_id, current_leaf_height, [*creation_height], |h| {
                 blockchain.get_leaf_by_height(h).ok().flatten()
             })
         else {
@@ -2918,13 +2663,8 @@ fn read_transaction_history(
             input_details,
             execution_status: None,
         };
-        let Some(summary) = utxo_record_summary(
-            &record,
-            Some(&included),
-            false,
-            &wallet_pkhs,
-            info.maturity_status.clone(),
-        ) else {
+        let Some(summary) = utxo_record_summary(&record, Some(&included), false, &wallet_pkhs)
+        else {
             continue;
         };
         transactions.push(summary);
@@ -3122,25 +2862,6 @@ fn read_transaction_detail(
     if let Some(ref addr) = address {
         wallet_addresses.insert(addr.clone());
     }
-    let wallet_pkhs_for_maturity: HashSet<[u8; 20]> = wallet_addresses
-        .iter()
-        .filter_map(|address| xtal::address_format::parse_address_input(address).ok())
-        .collect();
-    let maturity_status = maturity_status_for_txid(
-        blockchain.as_ref(),
-        &txid_bytes,
-        current_leaf_height,
-        Some(&wallet_pkhs_for_maturity),
-    )
-    .or_else(|| match block_height {
-        Some(creation_height) if tx_type_has_maturity(&details.tx_type) => {
-            let age = current_leaf_height.saturating_sub(creation_height);
-            let remaining = xtal::consensus::validation::COINBASE_MATURITY.saturating_sub(age);
-            Some(maturity_status(&details.tx_type, "locked", remaining))
-        }
-        _ => None,
-    });
-
     Ok(build_transaction_detail_response(TransactionDetailParts {
         txid,
         tx: &tx,
@@ -3153,7 +2874,6 @@ fn read_transaction_detail(
         execution_status,
         raw_receipt: raw_receipt.as_ref(),
         receipt,
-        maturity_status,
     }))
 }
 
@@ -3193,7 +2913,6 @@ fn build_utxo_detail(
     total_input: u64,
     total_output: u64,
     net_amount: i64,
-    maturity_status: Option<MaturityStatus>,
 ) -> UTXODetail {
     let bridge = match tx {
         Transaction::VmWithdrawal(withdrawal_tx) => Some(UTXOBridgeDetail::VmWithdrawal {
@@ -3209,7 +2928,6 @@ fn build_utxo_detail(
         total_input: total_input.into(),
         total_output: total_output.into(),
         net_amount: net_amount.into(),
-        maturity_status,
         bridge,
     }
 }
@@ -3434,7 +3152,6 @@ pub(crate) struct TransactionDetailParts<'a> {
     pub execution_status: Option<String>,
     pub raw_receipt: Option<&'a TransactionReceipt>,
     pub receipt: Option<TransactionReceiptDetail>,
-    pub maturity_status: Option<MaturityStatus>,
 }
 
 pub(crate) fn build_transaction_detail_response(
@@ -3460,7 +3177,6 @@ pub(crate) fn build_transaction_detail_response(
         execution_status,
         raw_receipt,
         receipt,
-        maturity_status,
     } = parts;
 
     annotate_transaction_io_ownership(&mut inputs, &mut outputs, wallet_addresses);
@@ -3491,7 +3207,6 @@ pub(crate) fn build_transaction_detail_response(
             total_input,
             total_output,
             net_amount,
-            maturity_status,
         )),
     };
 
@@ -3867,7 +3582,6 @@ fn vm_summary_from_record(
         timestamp,
         tx_type: view.tx_type.as_str().to_string(),
         execution_status,
-        maturity_status: None,
     })
 }
 
@@ -4316,7 +4030,6 @@ fn collect_pending_vm_mempool_transactions(
             timestamp,
             tx_type: view.tx_type.as_str().to_string(),
             execution_status,
-            maturity_status: None,
         });
     }
 
@@ -4381,7 +4094,6 @@ fn collect_active_stem_vm_transactions(
                     timestamp: stem_block.header.timestamp.max(stem_timestamp),
                     tx_type: view.tx_type.as_str().to_string(),
                     execution_status,
-                    maturity_status: None,
                 });
             }
         }
@@ -4982,18 +4694,38 @@ fn send_vm_transfer_inner(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+    use xtal::address::{encode_pkh, encode_sh, UtxoAddressKind};
     use xtal::blockchain::processing::utxo_verifier::ConsumedUtxo;
     use xtal::config::SHARDS_PER_XTAL;
     use xtal::fruit::core::FruitType;
-    use xtal::script::{create_stake_script, create_unstake_script, p2pkh_script_pubkey, Script};
+    use xtal::script::{create_stake_script, create_unstake_script, p2pkh_script_pubkey};
     use xtal::storage::UtxoPosition;
     use xtal::transaction::receipt::{BlockReceipts, TransactionReceipt, TxStatus};
+    use xtal::transaction::TxOut;
     use xtal::transaction::{
         AccountTransferTransaction, ContractCallTransaction, StandardTransaction,
     };
     use xtal::vm::abi::AbiValue;
     use xtal::vm::{ContractEvent, PendingWithdrawal};
     use xtal::wallet::vm_sweep::PlannedSweepLeg;
+
+    #[test]
+    fn send_recipient_keeps_the_address_kind() {
+        let hash = [0x34; 20];
+        let cases = [
+            (encode_sh(&hash), UtxoAddressKind::P2SH),
+            (encode_pkh(&hash), UtxoAddressKind::P2PKH),
+            (hex::encode(hash), UtxoAddressKind::P2PKH),
+            (format!("0x{}", hex::encode(hash)), UtxoAddressKind::P2PKH),
+        ];
+        for (address, kind) in cases {
+            let recipient = send_recipient(&address, 7).expect("valid address");
+            assert_eq!(recipient.kind, kind, "{address}");
+            assert_eq!(recipient.hash, hash, "{address}");
+            assert_eq!(recipient.amount, 7, "{address}");
+        }
+        assert!(send_recipient("not an address", 7).is_err());
+    }
 
     #[test]
     fn leaf_confirmations_count_from_leaf_height_only() {
@@ -5143,7 +4875,7 @@ mod tests {
                         find_utxo_inclusion(&record.txid, 42, record.height(), |height| {
                             (height == 42).then(|| live.clone())
                         });
-                    utxo_record_summary(record, inclusion.as_ref(), false, &owners, None)
+                    utxo_record_summary(record, inclusion.as_ref(), false, &owners)
                 })
                 .collect();
             assert_eq!(history.len(), 1, "{kind:?}");
@@ -5153,16 +4885,6 @@ mod tests {
             assert_eq!(history[0].confirmations, 1);
             assert_eq!(history[0].timestamp, 200);
             assert_eq!(history[0].tx_type, kind.as_str());
-            if matches!(kind, Coinbase | VmWithdrawal) {
-                assert_eq!(
-                    history[0]
-                        .maturity_status
-                        .as_ref()
-                        .unwrap()
-                        .blocks_until_mature,
-                    COINBASE_MATURITY
-                );
-            }
         }
     }
 
@@ -5214,230 +4936,15 @@ mod tests {
             _ => None,
         };
         let included = find_utxo_inclusion(&record.txid, 45, [42, 43], lookup).unwrap();
-        let row = utxo_record_summary(&record, Some(&included), false, &owners, None).unwrap();
+        let row = utxo_record_summary(&record, Some(&included), false, &owners).unwrap();
         assert_eq!(row.confirmations, 3);
         assert_eq!(row.timestamp, 200);
         assert!(find_utxo_inclusion(&record.txid, 42, [43], lookup).is_none());
         assert!(find_utxo_inclusion(&record.txid, 45, [42], lookup).is_none());
         assert!(find_utxo_inclusion(&record.txid, 45, [43], |_| None).is_none());
-        assert!(utxo_record_summary(
-            &record,
-            Some(&included),
-            false,
-            &HashSet::from([[9; 20]]),
-            None
-        )
-        .is_none());
-    }
-
-    fn balance_utxo(outpoint_tag: u8, amount: u64, script: Script) -> UtxoData {
-        UtxoData {
-            outpoint: ([outpoint_tag; 32], 0),
-            output: TxOut {
-                amount,
-                currency: CurrencyType::XTAL,
-                script_pubkey: script,
-            },
-            creation_height: 0,
-            is_coinbase: false,
-            is_withdrawal: false,
-            is_staking: false,
-        }
-    }
-
-    #[test]
-    fn utxo_data_from_entry_maps_all_fields() {
-        let pkh = [3u8; 20];
-        let entry = UtxoEntry {
-            amount: 7_777,
-            currency: CurrencyType::XTAL,
-            script_pubkey: p2pkh_script_pubkey(&pkh),
-            creation_height: 42,
-            is_coinbase: true,
-            is_withdrawal: false,
-            is_staking: false,
-        };
-
-        let utxo = utxo_data_from_entry([5u8; 32], 3, entry);
-        assert_eq!(utxo.outpoint, ([5u8; 32], 3));
-        assert_eq!(utxo.output.amount, 7_777);
-        assert_eq!(utxo.creation_height, 42);
-        assert!(utxo.is_coinbase);
-        assert!(!utxo.is_withdrawal);
-        assert!(!utxo.is_staking);
-        assert_eq!(utxo.output.script_pubkey, p2pkh_script_pubkey(&pkh));
-    }
-
-    #[test]
-    fn maturity_status_for_utxo_flags_young_coinbase() {
-        let pkh = [3u8; 20];
-        let mut utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        utxo.is_coinbase = true;
-        utxo.creation_height = 10;
-
-        let status = maturity_status_for_utxo(&utxo, 10 + COINBASE_MATURITY - 4)
-            .expect("young coinbase must report maturity status");
-        assert!(status.is_immature);
-        assert_eq!(status.kind.as_deref(), Some("coinbase"));
-        assert_eq!(status.phase.as_deref(), Some("locked"));
-        assert_eq!(status.blocks_until_mature, 4);
-    }
-
-    #[test]
-    fn maturity_status_for_utxo_none_for_plain_mature_p2pkh() {
-        let pkh = [3u8; 20];
-        let utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        assert!(maturity_status_for_utxo(&utxo, 100).is_none());
-    }
-
-    #[test]
-    fn maturity_status_for_utxo_flags_locked_unstake() {
-        let pkh = [3u8; 20];
-        let script = create_unstake_script(&pkh, &[2u8; 20], 5_000);
-        let mut utxo = balance_utxo(1, 5_000, script);
-        utxo.creation_height = 100;
-
-        let status = maturity_status_for_utxo(&utxo, 101)
-            .expect("locked unstake must report maturity status");
-        assert!(status.is_immature);
-        assert_eq!(status.kind.as_deref(), Some("unstake_release"));
-        assert_eq!(status.phase.as_deref(), Some("locked"));
-        assert!(status.blocks_until_mature > 0);
-    }
-
-    fn classify_wallet_balance(
-        utxos: &HashMap<[u8; 20], Vec<UtxoData>>,
-        spend_pkhs: &HashSet<[u8; 20]>,
-        spent: &HashSet<([u8; 32], u16)>,
-        height: u64,
-    ) -> xtal::wallet::balance::BalanceTotals {
-        let mut snapshot = xtal::wallet::balance::WalletSnapshot::default();
-        snapshot.utxos = utxos.clone();
-        snapshot.leaf_height = height;
-        snapshot.projected_balance(spend_pkhs, spent)
-    }
-
-    #[test]
-    fn classify_wallet_balance_counts_mature_spendable_as_confirmed() {
-        let pkh = [1u8; 20];
-        let utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        let spend_pkhs = HashSet::from([pkh]);
-
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), 100);
-        assert_eq!(totals.total, 5_000);
-        assert_eq!(totals.immature, 0);
-        assert_eq!(totals.confirmed, 5_000);
-    }
-
-    #[test]
-    fn history_receipt_at_a_known_high_index_is_also_available_when_unspent() {
-        let vk = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
-        let pkh = hash_public_key(&vk);
-        let wallet =
-            xtal::wallet::hd::HDWallet::from_public_keys(xtal::wallet::hd::ViewOnlyWalletData {
-                version: 3,
-                next_mining_index: 0,
-                next_receiving_index: 0,
-                next_change_index: 0,
-                next_vm_account_index: 0,
-                gap_limit: 20,
-                derived_public_keys: HashMap::from([(
-                    "m/44'/0'/0'/1/100".into(),
-                    hex::encode(vk.as_bytes()),
-                )]),
-            })
-            .unwrap();
-        let utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        let receipt =
-            Transaction::Standard(StandardTransaction::new(vec![], vec![utxo.output.clone()]));
-        assert!(transaction_outputs_to_pkhs(&receipt, &HashSet::from([pkh])));
-        let totals = classify_wallet_balance(
-            &HashMap::from([(pkh, vec![utxo])]),
-            &wallet.spend_candidate_pkhs(),
-            &HashSet::new(),
-            100,
-        );
-        assert_eq!(
-            totals.confirmed, 5_000,
-            "a stale address index must not separate history ownership from balance ownership"
-        );
-    }
-
-    #[test]
-    fn classify_wallet_balance_immature_coinbase_not_confirmed() {
-        let pkh = [1u8; 20];
-        let mut utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        utxo.is_coinbase = true;
-        utxo.creation_height = 100;
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        let spend_pkhs = HashSet::from([pkh]);
-
-        // Age just below maturity: counted in total and immature, not confirmed.
-        let young = 100 + COINBASE_MATURITY - 1;
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), young);
-        assert_eq!(totals.total, 5_000);
-        assert_eq!(totals.immature, 5_000);
-        assert_eq!(totals.confirmed, 0);
-
-        // At maturity it graduates to confirmed.
-        let mature = 100 + COINBASE_MATURITY;
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), mature);
-        assert_eq!(totals.immature, 0);
-        assert_eq!(totals.confirmed, 5_000);
-    }
-
-    #[test]
-    fn classify_wallet_balance_staked_counts_total_only() {
-        let pkh = [1u8; 20];
-        let script = create_stake_script(&pkh, &[2u8; 20], 5_000);
-        let utxo = balance_utxo(1, 5_000, script);
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        let spend_pkhs = HashSet::from([pkh]);
-
-        let totals =
-            classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), 1_000_000);
-        assert_eq!(totals.total, 5_000);
-        assert_eq!(totals.immature, 0, "active stake is not 'immature'");
-        assert_eq!(totals.confirmed, 0, "active stake is never spendable");
-    }
-
-    #[test]
-    fn classify_wallet_balance_locked_unstake_is_immature() {
-        let pkh = [1u8; 20];
-        let script = create_unstake_script(&pkh, &[2u8; 20], 5_000);
-        let mut utxo = balance_utxo(1, 5_000, script);
-        utxo.creation_height = 100;
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        let spend_pkhs = HashSet::from([pkh]);
-
-        // Inside the CSV window: immature, not confirmed.
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), 101);
-        assert_eq!(totals.immature, 5_000);
-        assert_eq!(totals.confirmed, 0);
-
-        // Far past any unstake lock: spendable.
-        let totals =
-            classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), 10_000_000);
-        assert_eq!(totals.immature, 0);
-        assert_eq!(totals.confirmed, 5_000);
-    }
-
-    #[test]
-    fn classify_wallet_balance_excludes_mempool_spent_from_confirmed() {
-        let pkh = [1u8; 20];
-        let utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        let outpoint = utxo.outpoint;
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        let spend_pkhs = HashSet::from([pkh]);
-        let spent = HashSet::from([outpoint]);
-
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &spent, 100);
-        assert_eq!(totals.total, 5_000, "mempool spends stay in total");
-        assert_eq!(totals.confirmed, 0, "mempool spends leave confirmed");
-        assert_eq!(
-            totals.pending_spent, 5_000,
-            "mempool-consumed value is available for projected-total replacement"
+        assert!(
+            utxo_record_summary(&record, Some(&included), false, &HashSet::from([[9; 20]]),)
+                .is_none()
         );
     }
 
@@ -5555,85 +5062,6 @@ mod tests {
             &send_record(&unrelated, &[external, source]),
             &HashSet::from([source])
         ));
-    }
-
-    #[test]
-    fn pending_wallet_balance_counts_self_payment_and_change() {
-        let wallet_pkh = [1u8; 20];
-        let external_pkh = [2u8; 20];
-        let txid = [7u8; 32];
-        let tx = Transaction::Standard(StandardTransaction::new(
-            Vec::new(),
-            vec![
-                TxOut {
-                    amount: 1_000,
-                    currency: CurrencyType::XTAL,
-                    script_pubkey: p2pkh_script_pubkey(&wallet_pkh),
-                },
-                TxOut {
-                    amount: 250,
-                    currency: CurrencyType::XTAL,
-                    script_pubkey: p2pkh_script_pubkey(&external_pkh),
-                },
-                TxOut {
-                    amount: 8_500,
-                    currency: CurrencyType::XTAL,
-                    script_pubkey: p2pkh_script_pubkey(&wallet_pkh),
-                },
-            ],
-        ));
-
-        let pending = pending_wallet_output_total(
-            [(&tx, txid)],
-            &HashSet::from([wallet_pkh]),
-            &HashSet::new(),
-        );
-
-        assert_eq!(pending, 9_500);
-    }
-
-    #[test]
-    fn pending_wallet_balance_excludes_output_spent_by_mempool_child() {
-        let wallet_pkh = [1u8; 20];
-        let parent_txid = [7u8; 32];
-        let child_txid = [8u8; 32];
-        let parent = Transaction::Standard(StandardTransaction::new(
-            Vec::new(),
-            vec![TxOut {
-                amount: 9_500,
-                currency: CurrencyType::XTAL,
-                script_pubkey: p2pkh_script_pubkey(&wallet_pkh),
-            }],
-        ));
-        let child = Transaction::Standard(StandardTransaction::new(
-            Vec::new(),
-            vec![TxOut {
-                amount: 9_000,
-                currency: CurrencyType::XTAL,
-                script_pubkey: p2pkh_script_pubkey(&wallet_pkh),
-            }],
-        ));
-
-        let pending = pending_wallet_output_total(
-            [(&parent, parent_txid), (&child, child_txid)],
-            &HashSet::from([wallet_pkh]),
-            &HashSet::from([(parent_txid, 0)]),
-        );
-
-        assert_eq!(pending, 9_000);
-    }
-
-    #[test]
-    fn classify_wallet_balance_non_spend_pkh_excluded_from_confirmed() {
-        let pkh = [1u8; 20];
-        let utxo = balance_utxo(1, 5_000, p2pkh_script_pubkey(&pkh));
-        let utxos_by_pkh = HashMap::from([(pkh, vec![utxo])]);
-        // pkh is watched (e.g. a VM account address) but not a spend candidate.
-        let spend_pkhs = HashSet::from([[9u8; 20]]);
-
-        let totals = classify_wallet_balance(&utxos_by_pkh, &spend_pkhs, &HashSet::new(), 100);
-        assert_eq!(totals.total, 5_000);
-        assert_eq!(totals.confirmed, 0);
     }
 
     #[test]
@@ -6225,14 +5653,6 @@ mod tests {
     }
 
     #[test]
-    fn tx_type_has_maturity_includes_vm_withdrawals() {
-        assert!(tx_type_has_maturity("coinbase"));
-        assert!(tx_type_has_maturity("vm_withdrawal"));
-        assert!(!tx_type_has_maturity("withdrawal"));
-        assert!(!tx_type_has_maturity("standard"));
-    }
-
-    #[test]
     fn transaction_history_filter_maps_practical_categories() {
         let tx = |tx_type: &str, amount: i64| TransactionSummary {
             txid: "00".to_string(),
@@ -6242,7 +5662,6 @@ mod tests {
             timestamp: 0,
             tx_type: tx_type.to_string(),
             execution_status: None,
-            maturity_status: None,
         };
 
         assert!(transaction_matches_history_filter(&tx("send", -10), "sent").unwrap());
@@ -6267,7 +5686,7 @@ mod tests {
         let mut record = send_record(&[1; 20], &[[2; 20]]);
         let owners = HashSet::from([[1; 20]]);
         let summary = |record: &TransactionRecord, in_mempool| {
-            utxo_record_summary(record, None, in_mempool, &owners, None)
+            utxo_record_summary(record, None, in_mempool, &owners)
         };
         assert_eq!(summary(&record, false).unwrap().confirmations, 0);
         record.confirmation = Some((100, 42));

@@ -1367,9 +1367,8 @@ export default function Validator() {
           {/* Stake Card - at top when validator is loaded */}
           <div data-tour="validator-stake">
             <StakeCard
-              withdrawableStake={withdrawableStake}
               activeStake={effectiveStake}
-              pendingStake={pendingStake}
+              totalStake={totalStake}
               availableBalance={availableBalance}
               pendingUnstake={pendingUnstake}
               immatureBalance={immatureBalance}

@@ -31,7 +31,6 @@ import {
 } from "@/components/common/TransactionDetailPrimitives";
 import { cn, formatTimeAgo, formatBytes, formatGas, toShards, absShards, type ShardAmount } from "@/lib/utils";
 import { getFruitColor } from "@/lib/fruitColors";
-import { getMaturityDisplay } from "@/lib/maturity";
 import type { TransactionDetail, UTXODetail, VMDetail } from "@/types";
 
 interface TransactionDetailPanelProps {
@@ -322,7 +321,6 @@ function UtxoDetailBody({
   style: ReturnType<typeof getTransactionStyle>;
 }) {
   const flowConfig = getFlowSectionConfig(detail.txType);
-  const maturityDisplay = getMaturityDisplay(utxoDetail.maturityStatus);
   const pending = detail.confirmations === 0;
 
   return (
@@ -443,14 +441,6 @@ function UtxoDetailBody({
               </div>
             </>
           )}
-        </div>
-      )}
-
-      {maturityDisplay && (
-        <div className="chamfered-sm border border-warning/30 bg-warning/10 px-4 py-3">
-          <p className="text-xs text-warning">
-            {maturityDisplay.detail}
-          </p>
         </div>
       )}
     </>

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { StakeCard } from "../src/components/Validator/StakeCard";
+import { TooltipProvider } from "../src/components/ui/tooltip";
 import { tauriCommand } from "../src/hooks/useTauriCommand";
 import { recoveryProgress, type WalletSyncStatus } from "../src/lib/walletRecovery";
-import { refreshWalletBalances } from "../src/stores/walletSession";
+import { refreshValidatorBalance, refreshWalletBalances } from "../src/stores/walletSession";
 import { PAGE_SIZE } from "../src/lib/pagination";
 import { loadTransactionPage, refreshHistoryAfterReorg } from "../src/stores/transactionHistory";
 import { useValidatorStore } from "../src/stores/validatorStore";
@@ -144,4 +148,111 @@ test("a slow wallet history read cannot replace the post-recovery page", async (
   assert.equal(await validator, 1);
   assert.equal(useWalletStore.getState().transactions[0].txid, "recovered");
   assert.equal(useValidatorStore.getState().transactions[0].txid, "earlier");
+});
+
+const xtal = (amount: number) => String(BigInt(amount) * 10n ** 9n);
+
+/**
+ * The stake card's rows as the user sees them, amounts in whole XTAL. Each
+ * argument overrides an otherwise empty validator.
+ */
+async function stakeCardRows(activeStake: number, balance: Record<string, unknown>) {
+  const store = useValidatorStore.getState();
+  store.setLoaded(true, "validator", "validator-address");
+  store.setValidatorInfo({
+    address: "validator-address",
+    effectiveStake: xtal(activeStake),
+    isActive: true,
+    activeProductions: [],
+    totalFruitsProduced: 0,
+    productionStats: [],
+  });
+  mockIPC((command) => {
+    assert.equal(command, "get_validator_balance_info");
+    return {
+      available_balance: "0",
+      withdrawable_stake: "0",
+      pending_stake: "0",
+      total_stake: "0",
+      pending_unstake: "0",
+      immature_balance: "0",
+      sponsored_stake: [],
+      ...balance,
+    };
+  });
+  await refreshValidatorBalance("validator-address");
+  const state = useValidatorStore.getState();
+  const markup = renderToStaticMarkup(createElement(TooltipProvider, null, createElement(StakeCard, {
+    ...state,
+    activeStake: state.effectiveStake,
+    sponsoredStake: state.sponsoredStake.map((entry) => ({ ...entry, label: "sponsor" })),
+    canUnstake: true,
+    hideBalances: false,
+    onToggleHide() {},
+    onStake() {},
+    onUnstake() {},
+  })));
+  const text = markup.replace(/<svg.*?<\/svg>/g, "").replace(/<[^>]*>/g, "|").replace(/\|+/g, "|");
+  return Object.fromEntries(
+    [...text.matchAll(/\|([^|\d]+)\|([\d,.]+) XTAL/g)].map(([, label, amount]) => [label, Number(amount.replaceAll(",", ""))])
+  );
+}
+
+test("the stake card gives every balance one row and hides the empty ones", async () => {
+  assert.deepEqual(await stakeCardRows(0, {}), { Available: 0 });
+  assert.deepEqual(
+    await stakeCardRows(20, {
+      available_balance: xtal(1),
+      withdrawable_stake: xtal(20),
+      pending_stake: xtal(300),
+      total_stake: xtal(320),
+      pending_unstake: xtal(4000),
+      immature_balance: xtal(50_000),
+    }),
+    {
+      Available: 1,
+      "Pending stake": 300,
+      // Unstake returns still in their lock count as immature, as in the wallet.
+      Immature: 54_000,
+    }
+  );
+});
+
+test("pending stake is all stake that consensus does not count yet", async () => {
+  const pending = async (activeStake: number, balance: Record<string, unknown>) =>
+    (await stakeCardRows(activeStake, balance))["Pending stake"];
+
+  const locked = { pending_stake: xtal(2000), total_stake: xtal(2000) };
+  assert.equal(await pending(0, locked), 2000, "just staked");
+  const matured = { withdrawable_stake: xtal(2000), total_stake: xtal(2000) };
+  assert.equal(await pending(0, matured), 2000, "matured, before the epoch boundary");
+  assert.equal(await pending(2000, matured), undefined, "active");
+
+  const belowMinimum = { withdrawable_stake: xtal(500), total_stake: xtal(500) };
+  assert.equal(await pending(0, belowMinimum), 500, "below the network minimum");
+
+  // Consensus counts unstaked coins until the boundary, so active is the larger.
+  const unstaked = await stakeCardRows(2000, {
+    withdrawable_stake: xtal(500),
+    total_stake: xtal(500),
+    pending_unstake: xtal(1500),
+  });
+  assert.deepEqual(unstaked, { Available: 0, Immature: 1500 });
+});
+
+test("sponsored stake is itemised below the stake it is part of", async () => {
+  const sponsored = {
+    withdrawable_stake: xtal(2000),
+    total_stake: xtal(2500),
+    sponsored_stake: [{ contract: "0x07", mature: "0", pending: xtal(500), total: xtal(500) }],
+  };
+  assert.deepEqual(await stakeCardRows(2000, sponsored), {
+    Available: 0,
+    "Pending stake": 500,
+    "Sponsoring sponsor": 500,
+  });
+  assert.deepEqual(await stakeCardRows(2500, sponsored), {
+    Available: 0,
+    "Sponsoring sponsor": 500,
+  });
 });

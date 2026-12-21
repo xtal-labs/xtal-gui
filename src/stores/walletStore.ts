@@ -12,7 +12,6 @@ import {
   initialTransactionPagination,
   type TransactionPagination,
 } from "@/lib/pagination";
-import { toShards } from "@/lib/utils";
 
 interface WalletState {
   // Wallet status
@@ -108,14 +107,7 @@ export const useWalletStore = create<WalletState>((set) => ({
       network: info.network,
     }),
 
-  setBalance: (balance) =>
-    set({
-      balance,
-      pendingTxCount:
-        toShards(balance.pending) > 0n
-          ? 1 // We don't track individual pending txs from balance
-          : 0,
-    }),
+  setBalance: (balance) => set({ balance }),
 
   setAddresses: (addresses) =>
     set((state) => ({

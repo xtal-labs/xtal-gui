@@ -11,10 +11,10 @@ export interface WalletInfo {
 export type NetworkType = "Mainnet" | "Testnet" | "Regtest";
 
 export interface WalletBalance {
-  confirmed: string; // in shards (1 XTAL = 10^9 shards)
-  pending: string; // wallet-owned outputs in live mempool transactions
-  immature: string; // coinbase rewards not yet spendable
-  total: string; // projected wallet-owned UTXO total after pending transactions settle
+  confirmed: string; // in shards (1 XTAL = 10^9 shards); confirmed, spendable now
+  pending: string; // unspent XTAL outputs paying this wallet in live mempool transactions, including change and self-payments
+  immature: string; // confirmed height-locked XTAL (young rewards/withdrawals, locked unstake returns), excluding staked principal
+  total: string; // confirmed UTXO holdings, including immature, committed and watched amounts; do not add pending to this
 }
 
 export interface Address {
@@ -64,20 +64,6 @@ export interface MultisigAddressInfo {
   type: "p2sh_multisig";
 }
 
-/**
- * Maturity status for coinbase/withdrawal transactions
- */
-export interface MaturityStatus {
-  /** Whether this transaction is still immature */
-  isImmature: boolean;
-  /** Number of leaf blocks until maturity (0 if mature) */
-  blocksUntilMature: number;
-  /** Semantic source of the maturity constraint */
-  kind?: "coinbase" | "vm_withdrawal" | "script_timelock" | "stake_activation" | "unstake_release";
-  /** Display phase for maturity/recognition state */
-  phase?: "locked" | "awaiting_epoch" | "mature";
-}
-
 export interface Transaction {
   txid: string;
   /** Transaction type - comes as txType from API (snake_case tx_type converted) */
@@ -93,8 +79,6 @@ export interface Transaction {
   memo?: string;
   /** Wallet-layer VM execution status */
   executionStatus?: TransactionExecutionStatus;
-  /** Maturity status for coinbase/withdrawal transactions */
-  maturityStatus?: MaturityStatus;
 }
 
 export type TransactionExecutionStatus =
@@ -183,7 +167,6 @@ export interface UTXODetail {
   totalInput: string;
   totalOutput: string;
   netAmount: string;
-  maturityStatus?: MaturityStatus;
   bridge?: UTXOBridgeDetail;
 }
 

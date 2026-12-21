@@ -8,6 +8,18 @@ const XTAL_VERSION_BYTE = 0xC7;
 const XTAL_P2SH_VERSION_BYTE = 0x06;
 
 /**
+ * Which script a UTXO address pays. Dropping it turns a script-hash payment
+ * into an unspendable key-hash one.
+ */
+export type UtxoAddressKind = "p2pkh" | "p2sh";
+
+export interface ParsedAddress {
+  pkh: string;
+  format: "base58" | "hex" | "0x-hex";
+  kind: UtxoAddressKind;
+}
+
+/**
  * Calculate the 4-byte checksum used in Base58Check: double Blake3 hash.
  * This matches the Rust implementation in src/address.rs
  */
@@ -63,10 +75,12 @@ export function encodeBase58Address(pkh: Uint8Array): string {
 }
 
 /**
- * Decode a Base58Check address to 20-byte PKH.
+ * Decode a Base58Check address to its kind and 20-byte hash.
  * Returns null if invalid (checksum mismatch, wrong version, wrong length).
  */
-export function decodeBase58Address(address: string): Uint8Array | null {
+export function decodeBase58Address(
+  address: string
+): { kind: UtxoAddressKind; hash: Uint8Array } | null {
   try {
     const decoded = bs58.decode(address);
 
@@ -76,7 +90,12 @@ export function decodeBase58Address(address: string): Uint8Array | null {
     }
 
     // Check version byte. UTXO addresses may name either P2PKH or P2SH outputs.
-    if (decoded[0] !== XTAL_VERSION_BYTE && decoded[0] !== XTAL_P2SH_VERSION_BYTE) {
+    let kind: UtxoAddressKind;
+    if (decoded[0] === XTAL_VERSION_BYTE) {
+      kind = "p2pkh";
+    } else if (decoded[0] === XTAL_P2SH_VERSION_BYTE) {
+      kind = "p2sh";
+    } else {
       return null;
     }
 
@@ -92,8 +111,8 @@ export function decodeBase58Address(address: string): Uint8Array | null {
       }
     }
 
-    // Return the PKH (bytes 1-20)
-    return decoded.slice(1, 21);
+    // The hash is bytes 1-20
+    return { kind, hash: decoded.slice(1, 21) };
   } catch {
     return null;
   }
@@ -124,25 +143,26 @@ export function formatVmAddress(hexPkh: string): string {
 /**
  * Parse an address input, auto-detecting the format.
  * Accepts both Base58Check and 40-char hex formats.
- * Returns the PKH as hex string, or null if invalid.
+ * Returns the hash as a hex string with its address kind, or null if invalid.
+ * Hex carries no version byte, so it names a key hash.
  */
-export function parseAddressInput(input: string): { pkh: string; format: "base58" | "hex" | "0x-hex" } | null {
+export function parseAddressInput(input: string): ParsedAddress | null {
   const trimmed = input.trim();
 
   // Try Base58 first (more likely for user input)
-  const pkh = decodeBase58Address(trimmed);
-  if (pkh) {
-    return { pkh: bytesToHex(pkh), format: "base58" };
+  const base58 = decodeBase58Address(trimmed);
+  if (base58) {
+    return { pkh: bytesToHex(base58.hash), format: "base58", kind: base58.kind };
   }
 
   // Try 0x-prefixed hex format (common for VM addresses)
   if (isValid0xHexAddress(trimmed)) {
-    return { pkh: trimmed.slice(2).toLowerCase(), format: "0x-hex" };
+    return { pkh: trimmed.slice(2).toLowerCase(), format: "0x-hex", kind: "p2pkh" };
   }
 
   // Try raw hex format
   if (isValidHexAddress(trimmed)) {
-    return { pkh: trimmed.toLowerCase(), format: "hex" };
+    return { pkh: trimmed.toLowerCase(), format: "hex", kind: "p2pkh" };
   }
 
   return null;

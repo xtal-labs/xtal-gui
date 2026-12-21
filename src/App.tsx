@@ -982,9 +982,10 @@ function AppContent() {
     }).catch((err) => console.error("Failed to sync wallet menu:", err));
   }, [apiPort, isInitializing, walletIsLoaded, availableWallets]);
 
-  // Poll the chain-health verdict once the node is up. A caught-up node that
-  // restarts with nothing to fetch rests at the Idle sync phase forever, and
-  // this verdict is what lets the badge read synced in that state.
+  // Poll the chain-health verdict once the node is up. The Idle sync phase
+  // lasts until the startup sync with a first peer finishes, or for good when
+  // every peer is behind this node, and this verdict is what lets the badge
+  // read synced in that state.
   useEffect(() => {
     if (apiPort === null) return;
     let cancelled = false;

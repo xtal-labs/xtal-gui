@@ -46,7 +46,7 @@ export async function refreshValidatorBalance(address: string) {
   if (validator.address !== address) return;
   validator.setBalanceInfo({
     availableBalance: info.availableBalance,
-    withdrawableStake: info.withdrawableStake ?? info.matureStake,
+    withdrawableStake: info.withdrawableStake,
     pendingStake: info.pendingStake,
     totalStake: info.totalStake,
     pendingUnstake: info.pendingUnstake,

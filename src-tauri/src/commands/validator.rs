@@ -5,7 +5,6 @@
 
 use xtal::shards::Shards;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -13,7 +12,6 @@ use tauri::State;
 
 use xtal::address_format::parse_address_input;
 use xtal::config::{ValidatorConfig, CONTRACT_ADDRESS};
-use xtal::consensus::validation::COINBASE_MATURITY;
 use xtal::fruit::production::{
     build_fruit_difficulty_report, FruitDifficultyInfo, FruitDifficultyRequest,
 };
@@ -21,9 +19,10 @@ use xtal::fruit::spec::get_fruits_by_stake_requirement;
 use xtal::fruit::FruitType;
 use xtal::interfaces::validator::ProductionResult;
 use xtal::interfaces::{ChainDataProvider, UtxoData};
-use xtal::script::{parse_stake_or_unstake_script, TimeLock};
 use xtal::transaction::CurrencyType;
-use xtal::validator::ValidatorService;
+use xtal::validator::{
+    classify_validator_utxo, ValidatorBalance, ValidatorService, ValidatorUtxoClass,
+};
 use xtal::vm::cage_contract::CAGE_CONTRACT_ADDRESS;
 use xtal::wallet::database::models::WalletType;
 use xtal::wallet::WalletManager;
@@ -302,14 +301,12 @@ pub struct ValidatorBalanceInfo {
     pub validator_address: String,
     pub available_balance: Shards, // UTXO balance (unstaked, available to stake)
     pub withdrawable_stake: Shards, // Staked XTAL available to unstake
-    pub mature_stake: Shards,      // Backward-compatible alias for withdrawable_stake
     pub pending_stake: Shards,     // Immature stake not yet effective
-    pub total_stake: Shards,       // Mature + pending stake
+    pub total_stake: Shards,       // Stake on every contract, mature + pending
     pub pending_unstake: Shards,   // Pending unstake (locked)
-    pub immature_balance: Shards,  // Non-stake immature balance + unconfirmed incoming
-    pub total_value: Shards,       // Sum of all
+    pub immature_balance: Shards,  // Confirmed non-stake outputs not spendable yet
     /// Stake held on contracts other than the canonical staking contract.
-    /// Counted in `total_stake` / `total_value` but never in `withdrawable_stake`,
+    /// Counted in `total_stake` but never in `withdrawable_stake`,
     /// which stays the canonical-only Unstake cap.
     pub sponsored_stake: Vec<SponsoredStakeEntry>,
 }
@@ -324,64 +321,6 @@ pub struct SponsoredStakeEntry {
     pub total: Shards,   // mature + pending
 }
 
-/// How one UTXO at the validator address contributes to the stake breakdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ValidatorUtxoClass {
-    /// Stake output past coinbase maturity and its CSV lock: unstakeable now.
-    MatureStake { contract: [u8; 20], amount: u64 },
-    /// Stake output still locked or immature.
-    PendingStake { contract: [u8; 20], amount: u64 },
-    /// Unstake output still inside its CSV lock.
-    PendingUnstake { amount: u64 },
-    /// Immature coinbase output (not a stake).
-    ImmatureCoinbase { amount: u64 },
-    /// Spendable outputs, other owners' stakes, matured unstakes.
-    Ignore,
-}
-
-/// Classify a UTXO the way the balance card and the unstake preconditions both
-/// need to see it, so the two can never disagree about what is unstakeable.
-fn classify_validator_utxo(
-    utxo: &UtxoData,
-    validator_pkh: &[u8; 20],
-    current_leaf_height: u64,
-) -> ValidatorUtxoClass {
-    let age = current_leaf_height.saturating_sub(utxo.creation_height);
-    let amount = utxo.output.amount;
-
-    let Some(info) = parse_stake_or_unstake_script(&utxo.output.script_pubkey) else {
-        if utxo.is_coinbase && age < COINBASE_MATURITY {
-            return ValidatorUtxoClass::ImmatureCoinbase { amount };
-        }
-        return ValidatorUtxoClass::Ignore;
-    };
-
-    if info.owner != *validator_pkh {
-        return ValidatorUtxoClass::Ignore;
-    }
-
-    let csv_locked = matches!(info.lock, TimeLock::Relative(lock) if age < lock);
-
-    if info.is_stake {
-        let maturity_locked = (utxo.is_coinbase || utxo.is_withdrawal) && age < COINBASE_MATURITY;
-        if maturity_locked || csv_locked {
-            ValidatorUtxoClass::PendingStake {
-                contract: info.contract,
-                amount,
-            }
-        } else {
-            ValidatorUtxoClass::MatureStake {
-                contract: info.contract,
-                amount,
-            }
-        }
-    } else if csv_locked {
-        ValidatorUtxoClass::PendingUnstake { amount }
-    } else {
-        ValidatorUtxoClass::Ignore
-    }
-}
-
 /// Get validator balance breakdown (available, staked, pending)
 #[tauri::command]
 pub async fn get_validator_balance_info(
@@ -393,94 +332,36 @@ pub async fn get_validator_balance_info(
         .get_validator(&address)
         .ok_or_else(|| format!("Validator not found: {}", address))?;
 
-    // Get available balance (spendable, non-staked UTXOs) from core library
-    let available_balance = service
-        .get_available_balance()
+    let balance = service
+        .get_balance()
         .map_err(|e| format!("Failed to get balance: {}", e))?;
 
-    // Scan UTXOs to compute wallet-facing stake breakdown.
-    let blockchain = state.services.blockchain();
-    let spent_outpoints = state.services.mempool().spent_outpoints();
-    let validator_pkh =
-        parse_address_input(&address).map_err(|e| format!("Invalid address: {}", e))?;
-    let current_leaf_height = blockchain.get_current_leaf_height();
+    Ok(validator_balance_info(address, balance))
+}
 
-    // Canonical-contract buckets. `withdrawable_stake` is the default Unstake cap,
-    // so it must stay canonical-only; stake on other contracts is reported per
-    // contract instead (an unstake tx cannot mix contracts).
-    let mut withdrawable_stake: u64 = 0;
-    let mut pending_stake: u64 = 0;
-    let mut pending_unstake: u64 = 0;
-    let mut immature_non_stake_balance: u64 = 0;
-    // Non-canonical contract → (mature, pending). BTreeMap keeps UI ordering stable.
-    let mut sponsored: BTreeMap<[u8; 20], (u64, u64)> = BTreeMap::new();
-
-    if let Ok(utxos) = blockchain.get_utxos(&validator_pkh) {
-        for utxo in &utxos {
-            if spent_outpoints.contains(&utxo.outpoint) {
-                continue;
-            }
-
-            match classify_validator_utxo(utxo, &validator_pkh, current_leaf_height) {
-                ValidatorUtxoClass::MatureStake { contract, amount } => {
-                    if contract == CONTRACT_ADDRESS {
-                        withdrawable_stake += amount;
-                    } else {
-                        sponsored.entry(contract).or_default().0 += amount;
-                    }
-                }
-                ValidatorUtxoClass::PendingStake { contract, amount } => {
-                    if contract == CONTRACT_ADDRESS {
-                        pending_stake += amount;
-                    } else {
-                        sponsored.entry(contract).or_default().1 += amount;
-                    }
-                }
-                ValidatorUtxoClass::PendingUnstake { amount } => pending_unstake += amount,
-                ValidatorUtxoClass::ImmatureCoinbase { amount } => {
-                    immature_non_stake_balance += amount
-                }
-                ValidatorUtxoClass::Ignore => {}
-            }
-        }
+fn validator_balance_info(
+    validator_address: String,
+    balance: ValidatorBalance,
+) -> ValidatorBalanceInfo {
+    ValidatorBalanceInfo {
+        validator_address,
+        available_balance: balance.available.into(),
+        withdrawable_stake: balance.mature_stake.into(),
+        pending_stake: balance.pending_stake.into(),
+        total_stake: balance.total_stake().into(),
+        pending_unstake: balance.pending_unstake.into(),
+        immature_balance: balance.immature.into(),
+        sponsored_stake: balance
+            .sponsored
+            .into_iter()
+            .map(|(contract, (mature, pending))| SponsoredStakeEntry {
+                contract: format!("0x{}", hex::encode(contract)),
+                mature: mature.into(),
+                pending: pending.into(),
+                total: (mature + pending).into(),
+            })
+            .collect(),
     }
-
-    // Source B: unconfirmed incoming funds, derived by the validator service from its
-    // own wallet rather than reassembled here from a database handle.
-    let pending_incoming = service.get_pending_incoming_balance().unwrap_or(0);
-
-    let sponsored_total: u64 = sponsored
-        .values()
-        .map(|(mature, pending)| mature + pending)
-        .sum();
-    let sponsored_stake = sponsored
-        .into_iter()
-        .map(|(contract, (mature, pending))| SponsoredStakeEntry {
-            contract: format!("0x{}", hex::encode(contract)),
-            mature: mature.into(),
-            pending: pending.into(),
-            total: (mature + pending).into(),
-        })
-        .collect();
-
-    let immature_balance = immature_non_stake_balance + pending_incoming;
-    // Consensus counts stake on every contract toward the validator's total, so the
-    // wallet view does too.
-    let total_stake = withdrawable_stake + pending_stake + sponsored_total;
-    let total_value = available_balance + total_stake + pending_unstake + immature_balance;
-
-    Ok(ValidatorBalanceInfo {
-        validator_address: address,
-        available_balance: available_balance.into(),
-        withdrawable_stake: withdrawable_stake.into(),
-        mature_stake: withdrawable_stake.into(),
-        pending_stake: pending_stake.into(),
-        total_stake: total_stake.into(),
-        pending_unstake: pending_unstake.into(),
-        immature_balance: immature_balance.into(),
-        total_value: total_value.into(),
-        sponsored_stake,
-    })
 }
 
 /// Helper function to parse fruit type from string
@@ -614,10 +495,9 @@ fn mature_stake_amount(
     current_leaf_height: u64,
 ) -> Option<u64> {
     match classify_validator_utxo(utxo, validator_pkh, current_leaf_height) {
-        ValidatorUtxoClass::MatureStake {
-            contract: found,
-            amount,
-        } if found == *contract => Some(amount),
+        ValidatorUtxoClass::MatureStake { contract: found } if found == *contract => {
+            Some(utxo.output.amount)
+        }
         _ => None,
     }
 }
@@ -1234,15 +1114,16 @@ pub async fn get_fruit_production_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        classify_validator_utxo, fruit_production_stats, mature_stake_amount, ValidatorUtxoClass,
-    };
+    use super::{fruit_production_stats, mature_stake_amount, validator_balance_info};
+    use std::collections::BTreeMap;
     use xtal::config::CONTRACT_ADDRESS;
     use xtal::fruit::spec::get_spec;
     use xtal::fruit::FruitType;
     use xtal::interfaces::UtxoData;
     use xtal::script::create_stake_script_with_duration;
+    use xtal::shards::Shards;
     use xtal::transaction::{CurrencyType, TxOut};
+    use xtal::validator::ValidatorBalance;
 
     const LOCK: u64 = 12;
     const OWNER: [u8; 20] = [1u8; 20];
@@ -1264,44 +1145,30 @@ mod tests {
         }
     }
 
+    /// The library sorts the outputs. This maps its figures onto the card's
+    /// fields, where each may appear once.
     #[test]
-    fn classifies_canonical_mature_stake() {
-        let utxo = stake_utxo(OWNER, CONTRACT_ADDRESS, 100);
-        assert_eq!(
-            classify_validator_utxo(&utxo, &OWNER, 100 + LOCK),
-            ValidatorUtxoClass::MatureStake {
-                contract: CONTRACT_ADDRESS,
-                amount: AMOUNT
-            }
-        );
-    }
+    fn balance_fields_carry_each_figure_once() {
+        let balance = ValidatorBalance {
+            available: 1,
+            mature_stake: 10,
+            pending_stake: 100,
+            sponsored: BTreeMap::from([(SPONSORED, (1_000, 10_000))]),
+            pending_unstake: 100_000,
+            immature: 1_000_000,
+            total: 1_111_111,
+        };
+        let info = validator_balance_info("v".into(), balance);
 
-    #[test]
-    fn classifies_sponsored_stake_by_contract_and_lock() {
-        let utxo = stake_utxo(OWNER, SPONSORED, 100);
-        assert_eq!(
-            classify_validator_utxo(&utxo, &OWNER, 100 + LOCK - 1),
-            ValidatorUtxoClass::PendingStake {
-                contract: SPONSORED,
-                amount: AMOUNT
-            }
-        );
-        assert_eq!(
-            classify_validator_utxo(&utxo, &OWNER, 100 + LOCK),
-            ValidatorUtxoClass::MatureStake {
-                contract: SPONSORED,
-                amount: AMOUNT
-            }
-        );
-    }
-
-    #[test]
-    fn ignores_stake_owned_by_other_pkh() {
-        let utxo = stake_utxo([2u8; 20], CONTRACT_ADDRESS, 0);
-        assert_eq!(
-            classify_validator_utxo(&utxo, &OWNER, LOCK),
-            ValidatorUtxoClass::Ignore
-        );
+        assert_eq!(info.available_balance, Shards(1));
+        assert_eq!(info.withdrawable_stake, Shards(10));
+        assert_eq!(info.pending_stake, Shards(100));
+        assert_eq!(info.sponsored_stake[0].mature, Shards(1_000));
+        assert_eq!(info.sponsored_stake[0].pending, Shards(10_000));
+        assert_eq!(info.sponsored_stake[0].total, Shards(11_000));
+        assert_eq!(info.total_stake, Shards(11_110));
+        assert_eq!(info.pending_unstake, Shards(100_000));
+        assert_eq!(info.immature_balance, Shards(1_000_000));
     }
 
     #[test]
