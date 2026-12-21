@@ -81,6 +81,9 @@ pub struct AppState {
     /// owns it — the node keeps no sync registry, and no command starts or
     /// stops anything. A validator's wallet is synced by the validator itself.
     pub wallet_sync: Option<WalletSyncFollower>,
+
+    /// One wallet refresh requests balance, addresses and history together.
+    pub wallet_read_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -140,6 +143,7 @@ impl AppState {
             abi_cache: Mutex::new(abi_cache),
             ipfs_client,
             wallet_sync,
+            wallet_read_slots: Arc::new(tokio::sync::Semaphore::new(3)),
         }
     }
 

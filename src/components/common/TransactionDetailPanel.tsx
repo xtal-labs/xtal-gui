@@ -814,9 +814,9 @@ export function TransactionDetailPanel({
 
                     <div className="text-center">
                       <p className="text-[10px] font-heading text-foreground-muted tracking-wider uppercase">
-                        Block
+                        Leaf
                       </p>
-                      {visibleDetail.blockHeight ? (
+                      {visibleDetail.blockHeight != null ? (
                         <span className="text-sm font-mono flex items-center justify-center gap-1">
                           <Layers className="h-3 w-3 text-foreground-muted" />
                           {visibleDetail.blockHeight.toLocaleString()}

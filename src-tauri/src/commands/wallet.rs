@@ -9,16 +9,14 @@
 
 use xtal::shards::{Shards, SignedShards};
 
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::State;
 use xtal::fruit::codec::{Decode, Encode};
 
-use xtal::address::encode_sh;
 use xtal::address_format::{format_contract_address, format_utxo_address, parse_address_input};
 use xtal::blockchain::Block;
 use xtal::consensus::validation::COINBASE_MATURITY;
@@ -26,9 +24,9 @@ use xtal::crypto::hash_public_key;
 use xtal::gas::TX_BASE_GAS;
 use xtal::interfaces::ChainDataProvider;
 use xtal::interfaces::UtxoData;
+use xtal::node::services::Services;
 use xtal::script::{
-    extract_address_from_script, extract_pkh_from_script, multisig_script_pubkey, p2sh_script_hash,
-    parse_stake_or_unstake_script, TimeLock, MAX_MULTISIG_KEYS,
+    extract_address_from_script, extract_pkh_from_script, parse_stake_or_unstake_script, TimeLock,
 };
 use xtal::storage::types::UtxoEntry;
 use xtal::transaction::builders::MIN_CALL_GAS;
@@ -43,6 +41,7 @@ use xtal::wallet::database::models::{
     InputDetail, KeyType, TransactionRecord, TransactionType, WalletScriptRecord, WalletType,
 };
 use xtal::wallet::database::queries::WalletQueries;
+use xtal::wallet::manager::MultisigAddress;
 use xtal::wallet::transfer::{TransferRecipient, TransferRequest, UtxoAddressBalance};
 use xtal::wallet::vm_sweep::{
     SubmittedSweepLeg as LibSubmittedSweepLeg, SweepGas, SweepLegQuote, SweepPlanError,
@@ -109,20 +108,6 @@ pub struct WalletCreationResult {
 pub struct WalletLoadResult {
     pub wallet_name: String,
     pub primary_address: String,
-}
-
-/// Result of creating a P2SH multisig address.
-#[derive(Debug, Clone, Serialize)]
-pub struct MultisigAddressResult {
-    pub address: String,
-    pub script_hash: String,
-    pub redeem_script: String,
-    pub threshold: u8,
-    pub public_keys: Vec<String>,
-    pub label: Option<String>,
-    pub saved: bool,
-    #[serde(rename = "type")]
-    pub script_type: String,
 }
 
 /// Saved script-address metadata for wallet display and PSXT construction.
@@ -272,17 +257,6 @@ fn combine_maturity_status(
     }
 }
 
-fn lock_blocks_remaining(lock: &TimeLock, creation_height: u64, current_leaf_height: u64) -> u64 {
-    match lock {
-        TimeLock::None => 0,
-        TimeLock::Absolute(height) => height.saturating_sub(current_leaf_height),
-        TimeLock::Relative(lock) => {
-            let age = current_leaf_height.saturating_sub(creation_height);
-            lock.saturating_sub(age)
-        }
-    }
-}
-
 fn next_epoch_refresh_remaining(eligible_height: u64, current_leaf_height: u64) -> u64 {
     let leaves_per_epoch = xtal::blockchain::constants::LEAVES_PER_EPOCH;
     if leaves_per_epoch == 0 {
@@ -311,7 +285,9 @@ fn maturity_status_for_utxo(utxo: &UtxoData, current_leaf_height: u64) -> Option
     }
 
     let info = parse_stake_or_unstake_script(&utxo.output.script_pubkey)?;
-    let remaining = lock_blocks_remaining(&info.lock, utxo.creation_height, current_leaf_height);
+    let remaining = info
+        .lock
+        .blocks_remaining(utxo.creation_height, current_leaf_height);
     if remaining > 0 {
         let kind = if info.is_stake {
             "stake_activation"
@@ -517,21 +493,9 @@ pub(crate) fn wallet_owned_pkhs_from_queries(
     let mut owned = Vec::new();
 
     for key in all_keys {
-        let Ok(pk_bytes) = hex::decode(&key.public_key_hex) else {
+        let Some(pkh) = key.public_key_hash() else {
             continue;
         };
-        if pk_bytes.len() != 32 {
-            continue;
-        }
-
-        let Ok(pk_array) = <[u8; 32]>::try_from(pk_bytes.as_slice()) else {
-            continue;
-        };
-        let Ok(vk) = VerifyingKey::from_bytes(&pk_array) else {
-            continue;
-        };
-
-        let pkh = hash_public_key(&vk);
         if seen.insert(pkh) {
             owned.push(WalletOwnedPkh {
                 pkh,
@@ -1461,7 +1425,11 @@ pub async fn get_wallet_sync_status(
         .and_then(|follower| follower.running().borrow().clone())
         .filter(|service| service.wallet_id() == wallet_id)
         .ok_or("Wallet synchronization is starting")?;
-    let status = service.get_status().await;
+    // Status must remain available even when every wallet read slot is busy.
+    let runtime = tokio::runtime::Handle::current();
+    let status = tokio::task::spawn_blocking(move || runtime.block_on(service.get_status()))
+        .await
+        .map_err(|e| format!("Wallet status read failed: {e}"))?;
     Ok(WalletSyncStatus {
         current_height: status.current_height,
         target_height: status.target_height,
@@ -1518,69 +1486,77 @@ pub async fn get_wallet_status(state: State<'_, AppState>) -> Result<WalletStatu
     }
 }
 
-/// Get wallet balance
-///
-/// This queries the database directly for public keys - no wallet unlock required.
-/// The balance is calculated from UTXOs on the blockchain for each stored address.
-/// Immature coinbase/withdrawal UTXOs are tracked separately and excluded from spendable balance.
-#[tauri::command]
-pub async fn get_wallet_balance(state: State<'_, AppState>) -> Result<WalletBalance, String> {
-    let wallet = state
-        .services
+/// Keep the whole read (including SQLite locks and result construction) off
+/// Tauri's async workers. A dropped caller cannot release a running job's slot.
+async fn wallet_read<T: Send + 'static>(
+    state: &AppState,
+    read: impl FnOnce(&Services) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let services = Arc::clone(&state.services);
+    let session = services
         .wallet
         .as_ref()
-        .ok_or("Wallet not available")?;
-
-    if !wallet.is_loaded() {
-        return Err("No wallet loaded".to_string());
-    }
-
-    // One batch pass over the chain UTXO set for every wallet-owned PKH
-    // (includes validator staking keys). The spend-candidate subset drives
-    // `confirmed` so the displayed spendable balance matches the UTXO pool
-    // the unified send path can actually select from.
-    let blockchain = state.services.blockchain();
-    let current_leaf_height = blockchain.get_current_leaf_height();
-    let pkhs = get_wallet_pkh_set(wallet)?;
-    let utxos_by_pkh = blockchain
-        .get_utxos_for_addresses(&pkhs)
-        .map_err(|e| format!("Failed to get wallet UTXOs: {}", e))?;
-    let spend_pkhs = wallet.spend_candidate_pkhs().unwrap_or_default();
-    let mempool = state.services.mempool();
-    let pending_transactions = mempool.get_transactions_with_hashes();
-    let spent_outpoints = mempool.spent_outpoints();
-
-    let totals = classify_wallet_balance(
-        &utxos_by_pkh,
-        &spend_pkhs,
-        &spent_outpoints,
-        current_leaf_height,
-    );
-
-    // A pending transaction consumes its selected confirmed inputs immediately,
-    // but its wallet-owned replacement outputs (change, self-payments, or an
-    // incoming payment) do not enter the canonical UTXO table until confirmation.
-    // Surface those outputs as pending so value does not disappear from the UI.
-    let pending = pending_wallet_output_total(
-        pending_transactions
-            .iter()
-            .map(|(tx, txid)| (tx.as_ref(), *txid)),
-        &pkhs,
-        &spent_outpoints,
-    );
-
-    let projected_total = totals
-        .total
-        .saturating_sub(totals.pending_spent)
-        .saturating_add(pending);
-
-    Ok(WalletBalance {
-        confirmed: totals.confirmed.into(),
-        pending: pending.into(),
-        immature: totals.immature.into(),
-        total: projected_total.into(),
-        currency: "XTAL".to_string(),
+        .map(|wallet| wallet.watch_current_wallet());
+    let slot = state
+        .wallet_read_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Wallet read service unavailable")?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let changed = || {
+            session
+                .as_ref()
+                .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+        };
+        if changed() {
+            return Err("Wallet changed during read".into());
+        }
+        let result = read(&services)?;
+        if changed() {
+            return Err("Wallet changed during read".into());
+        }
+        Ok(result)
     })
+    .await
+    .map_err(|e| format!("Wallet read failed: {e}"))?
+}
+
+/// Project confirmed wallet rows through the mempool. A pending send consumes
+/// its inputs immediately and its unspent change appears in pending.
+#[tauri::command]
+pub async fn get_wallet_balance(state: State<'_, AppState>) -> Result<WalletBalance, String> {
+    wallet_read(&state, |services| {
+        let wallet = loaded_wallet_from_services(services)?;
+        let snapshot = wallet
+            .balance_snapshot(services.blockchain().as_ref())
+            .map_err(|e| e.to_string())?;
+        let spend_pkhs = wallet.spend_candidate_pkhs().map_err(|e| e.to_string())?;
+        let mempool = services.mempool();
+        let pending_transactions = mempool.get_transactions_with_hashes();
+        let spent_outpoints = mempool.spent_outpoints();
+        let totals = snapshot.projected_balance(&spend_pkhs, &spent_outpoints);
+        let pending = pending_wallet_output_total(
+            pending_transactions
+                .iter()
+                .map(|(tx, txid)| (tx.as_ref(), *txid)),
+            &snapshot.owned,
+            &spent_outpoints,
+        );
+        let projected_total = totals
+            .total
+            .saturating_sub(totals.pending_spent)
+            .saturating_add(pending);
+        Ok(WalletBalance {
+            confirmed: totals.confirmed.into(),
+            pending: pending.into(),
+            immature: totals.immature.into(),
+            total: projected_total.into(),
+            currency: "XTAL".to_string(),
+        })
+    })
+    .await
 }
 
 /// Sum wallet-owned XTAL outputs that exist only in the mempool. Outputs
@@ -1608,79 +1584,11 @@ fn pending_wallet_output_total<'a>(
                 })
         })
         .filter(|output| {
-            extract_pkh_from_script(&output.script_pubkey)
+            extract_address_from_script(&output.script_pubkey)
                 .map(|pkh| wallet_pkhs.contains(&pkh))
                 .unwrap_or(false)
         })
         .fold(0u64, |total, output| total.saturating_add(output.amount))
-}
-
-/// Single-pass totals over the wallet's chain UTXOs.
-struct BalanceTotals {
-    /// Every wallet-owned UTXO amount, all currencies.
-    total: u64,
-    /// Coinbase/withdrawal younger than maturity plus CSV-locked unstake
-    /// returns.
-    immature: u64,
-    /// What the unified send path can select right now: spend-candidate
-    /// ownership, XTAL, spendable at the current height, and not consumed
-    /// by a pending mempool transaction.
-    confirmed: u64,
-    /// Canonical wallet-owned XTAL consumed by live mempool transactions.
-    pending_spent: u64,
-}
-
-fn classify_wallet_balance(
-    utxos_by_pkh: &HashMap<[u8; 20], Vec<UtxoData>>,
-    spend_pkhs: &HashSet<[u8; 20]>,
-    spent_outpoints: &HashSet<([u8; 32], u16)>,
-    current_leaf_height: u64,
-) -> BalanceTotals {
-    let mut totals = BalanceTotals {
-        total: 0,
-        immature: 0,
-        confirmed: 0,
-        pending_spent: 0,
-    };
-
-    for (pkh, utxos) in utxos_by_pkh {
-        for utxo in utxos {
-            let amount = utxo.output.amount;
-            totals.total = totals.total.saturating_add(amount);
-
-            if utxo.output.currency == CurrencyType::XTAL
-                && spent_outpoints.contains(&utxo.outpoint)
-            {
-                totals.pending_spent = totals.pending_spent.saturating_add(amount);
-            }
-
-            if utxo.is_coinbase || utxo.is_withdrawal {
-                let age = current_leaf_height.saturating_sub(utxo.creation_height);
-                if age < COINBASE_MATURITY {
-                    totals.immature = totals.immature.saturating_add(amount);
-                }
-            } else if let Some(info) = parse_stake_or_unstake_script(&utxo.output.script_pubkey) {
-                if !info.is_stake {
-                    if let TimeLock::Relative(lock) = info.lock {
-                        let age = current_leaf_height.saturating_sub(utxo.creation_height);
-                        if age < lock {
-                            totals.immature = totals.immature.saturating_add(amount);
-                        }
-                    }
-                }
-            }
-
-            if spend_pkhs.contains(pkh)
-                && utxo.output.currency == CurrencyType::XTAL
-                && utxo.is_spendable(current_leaf_height)
-                && !spent_outpoints.contains(&utxo.outpoint)
-            {
-                totals.confirmed = totals.confirmed.saturating_add(amount);
-            }
-        }
-    }
-
-    totals
 }
 
 /// Individual UTXO information for the deposit picker
@@ -1709,11 +1617,11 @@ pub struct WalletUtxo {
 /// Returns each UTXO with eligibility info for CAGE deposit (consume_utxo).
 #[tauri::command]
 pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<WalletUtxo>, String> {
-    let wallet = state
-        .services
-        .wallet
-        .as_ref()
-        .ok_or("Wallet not available")?;
+    wallet_read(&state, read_unspent_outputs).await
+}
+
+fn read_unspent_outputs(services: &Services) -> Result<Vec<WalletUtxo>, String> {
+    let wallet = services.wallet.as_ref().ok_or("Wallet not available")?;
 
     if !wallet.is_loaded() {
         return Err("No wallet loaded".to_string());
@@ -1727,7 +1635,7 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
         .get_public_keys(&wallet_id, None)
         .map_err(|e| format!("Failed to get public keys: {}", e))?;
 
-    let blockchain = state.services.blockchain();
+    let blockchain = services.blockchain();
     let current_leaf_height = blockchain.get_current_leaf_height();
 
     let pkhs = get_wallet_pkh_set(wallet)?;
@@ -1735,7 +1643,7 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
         .get_utxos_for_addresses(&pkhs)
         .map_err(|e| format!("Failed to get wallet UTXOs: {}", e))?;
 
-    let mut unavailable = state.services.mempool().spent_outpoints();
+    let mut unavailable = services.mempool().spent_outpoints();
     unavailable.extend(
         wallet
             .deposit_reserved_outpoints()
@@ -1747,7 +1655,8 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
         let address = format_utxo_address(pkh);
 
         for utxo in owned {
-            let confirmations = current_leaf_height.saturating_sub(utxo.creation_height);
+            // Maturity counts elapsed leaves. Display includes the containing leaf.
+            let age = current_leaf_height.saturating_sub(utxo.creation_height);
 
             // Determine eligibility for CAGE deposit
             let (mut is_eligible, mut ineligible_reason) = if unavailable.contains(&utxo.outpoint) {
@@ -1760,14 +1669,14 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
             } else if utxo.is_staking {
                 (false, Some("staking".to_string()))
             } else if utxo.is_coinbase {
-                if confirmations < COINBASE_MATURITY {
+                if age < COINBASE_MATURITY {
                     (false, Some("immature coinbase".to_string()))
                 } else {
                     // Mature coinbase — still ineligible: CAGE only accepts standard UTXOs
                     (false, Some("coinbase".to_string()))
                 }
             } else if utxo.is_withdrawal {
-                if confirmations < COINBASE_MATURITY {
+                if age < COINBASE_MATURITY {
                     (false, Some("immature withdrawal".to_string()))
                 } else {
                     (false, Some("withdrawal".to_string()))
@@ -1776,7 +1685,7 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
                 if info.is_stake {
                     (false, Some("staking".to_string()))
                 } else if let TimeLock::Relative(lock) = info.lock {
-                    if confirmations < lock {
+                    if age < lock {
                         (false, Some("timelocked".to_string()))
                     } else {
                         (true, None)
@@ -1808,7 +1717,10 @@ pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<Wall
                 vout: utxo.outpoint.1,
                 amount: utxo.output.amount.into(),
                 address: address.clone(),
-                confirmations,
+                confirmations: u64::from(leaf_confirmations(
+                    current_leaf_height,
+                    Some(utxo.creation_height),
+                )),
                 is_eligible,
                 ineligible_reason,
             });
@@ -1892,97 +1804,27 @@ pub async fn create_multisig_address(
     public_keys: Vec<String>,
     label: Option<String>,
     save: Option<bool>,
-) -> Result<MultisigAddressResult, String> {
-    if !(2..=MAX_MULTISIG_KEYS).contains(&public_keys.len()) {
-        return Err(format!(
-            "public_keys must contain between 2 and {} keys",
-            MAX_MULTISIG_KEYS
-        ));
-    }
-
-    if threshold == 0 || threshold as usize > public_keys.len() {
-        return Err(
-            "threshold must be at least 1 and no greater than public_keys length".to_string(),
-        );
-    }
-
-    let mut seen = HashSet::new();
-    let mut parsed_keys = Vec::with_capacity(public_keys.len());
-    let mut canonical_public_keys = Vec::with_capacity(public_keys.len());
-
-    for key_hex in &public_keys {
-        let bytes = hex::decode(key_hex)
-            .map_err(|e| format!("Invalid public key hex '{}': {}", key_hex, e))?;
-        if bytes.len() != 32 {
-            return Err(format!(
-                "Public key must be 32 bytes, got {} bytes",
-                bytes.len()
-            ));
+) -> Result<MultisigAddress, String> {
+    let wallet = state.services.wallet.clone();
+    let session = wallet.as_ref().map(|w| w.watch_current_wallet());
+    tokio::task::spawn_blocking(move || {
+        if session.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+            return Err("Wallet changed before saving multisig address".to_string());
         }
-
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&bytes);
-        if !seen.insert(key_bytes) {
-            return Err("Duplicate public keys are not allowed".to_string());
-        }
-
-        let verifying_key = VerifyingKey::from_bytes(&key_bytes)
-            .map_err(|e| format!("Invalid Ed25519 public key: {}", e))?;
-        canonical_public_keys.push(hex::encode(key_bytes));
-        parsed_keys.push(verifying_key);
-    }
-
-    let redeem_script = multisig_script_pubkey(&parsed_keys, threshold)
-        .map_err(|e| format!("Invalid multisig script: {}", e))?;
-    let script_hash = p2sh_script_hash(&redeem_script);
-    let address = encode_sh(&script_hash);
-    let redeem_script_hex = hex::encode(redeem_script.bytes());
-    let should_save = save.unwrap_or(true);
-    let mut saved = false;
-
-    if should_save {
-        let wallet = state
-            .services
-            .wallet
-            .as_ref()
-            .ok_or("Wallet not available")?;
-        let wallet_id = wallet.current_wallet_id().ok_or("Wallet not loaded")?;
-        let db = wallet.database().ok_or("Wallet database not available")?;
-        let queries = WalletQueries::new(db.connection());
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let public_keys_json = serde_json::to_string(&canonical_public_keys)
-            .map_err(|e| format!("Failed to encode public keys: {}", e))?;
-
-        queries
-            .upsert_wallet_script(&WalletScriptRecord {
-                id: None,
-                wallet_id,
-                address: address.clone(),
-                script_hash,
-                script_type: "p2sh_multisig".to_string(),
-                redeem_script_hex: redeem_script_hex.clone(),
-                threshold: Some(threshold),
-                public_keys_json: Some(public_keys_json),
-                label: label.clone(),
-                created_at,
-            })
-            .map_err(|e| format!("Failed to save multisig address: {}", e))?;
-        saved = true;
-    }
-
-    Ok(MultisigAddressResult {
-        address,
-        script_hash: hex::encode(script_hash),
-        redeem_script: redeem_script_hex,
-        threshold,
-        public_keys: canonical_public_keys,
-        label,
-        saved,
-        script_type: "p2sh_multisig".to_string(),
+        MultisigAddress::create(
+            threshold,
+            &public_keys,
+            label,
+            save.unwrap_or(true),
+            wallet.as_deref(),
+        )
+        .map_err(|e| match e {
+            WalletError::InvalidInput(message) => message,
+            other => other.to_string(),
+        })
     })
+    .await
+    .map_err(|e| format!("Multisig address creation failed: {e}"))?
 }
 
 /// List saved P2SH multisig addresses for the loaded wallet.
@@ -2017,11 +1859,11 @@ pub async fn get_addresses(
     state: State<'_, AppState>,
     _limit: Option<usize>,
 ) -> Result<Vec<WalletAddressInfo>, String> {
-    let wallet = state
-        .services
-        .wallet
-        .as_ref()
-        .ok_or("Wallet not available")?;
+    wallet_read(&state, read_addresses).await
+}
+
+fn read_addresses(services: &Services) -> Result<Vec<WalletAddressInfo>, String> {
+    let wallet = services.wallet.as_ref().ok_or("Wallet not available")?;
     let wallet_id = wallet.current_wallet_id();
     let wallet_record = if let (Some(db), Some(wallet_id)) = (wallet.database(), wallet_id.as_ref())
     {
@@ -2039,10 +1881,7 @@ pub async fn get_addresses(
         .filter(|record| record.wallet_type == WalletType::Validator)
         .and_then(|record| record.validator_address());
     let balances: HashMap<[u8; 20], UtxoAddressBalance> = wallet
-        .utxo_address_balances(
-            state.services.blockchain().as_ref(),
-            state.services.mempool(),
-        )
+        .utxo_address_balances(services.blockchain().as_ref(), services.mempool())
         .map_err(|e| format!("Failed to read address balances: {}", e))?
         .into_iter()
         .map(|balance| (balance.pkh, balance))
@@ -2530,7 +2369,10 @@ fn find_utxo_inclusion(
     leaf_at: impl Fn(u64) -> Option<Arc<Block>>,
 ) -> Option<UtxoInclusion> {
     heights.into_iter().find_map(|height| {
-        let age = tip.checked_sub(height)?;
+        let confirmations = leaf_confirmations(tip, Some(height));
+        if confirmations == 0 {
+            return None;
+        }
         let leaf = leaf_at(height)?;
         if !leaf.is_leaf() {
             return None;
@@ -2543,7 +2385,7 @@ fn find_utxo_inclusion(
             tx: tx.clone(),
             height,
             timestamp: leaf.header.timestamp,
-            confirmations: u32::try_from(age.saturating_add(1)).unwrap_or(u32::MAX),
+            confirmations,
         })
     })
 }
@@ -2655,21 +2497,31 @@ pub async fn get_transaction_history(
     wallet_id: Option<String>,
     tx_type_filter: Option<String>,
 ) -> Result<TransactionHistoryResponse, String> {
-    let mempool = state.services.mempool();
-    let blockchain = state.services.blockchain();
+    wallet_read(&state, move |services| {
+        read_transaction_history(services, limit, offset, address, wallet_id, tx_type_filter)
+    })
+    .await
+}
+
+fn read_transaction_history(
+    services: &Services,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    address: Option<String>,
+    wallet_id: Option<String>,
+    tx_type_filter: Option<String>,
+) -> Result<TransactionHistoryResponse, String> {
+    let mempool = services.mempool();
+    let blockchain = services.blockchain();
     let current_leaf_height = blockchain.get_current_leaf_height();
     let limit = limit.unwrap_or(50);
     let mut transactions = Vec::new();
     let mut seen_txids = std::collections::HashSet::new();
-    let main_db = state.services.wallet.as_ref().and_then(|w| w.database());
+    let main_db = services.wallet.as_ref().and_then(|w| w.database());
     let main_pair = || {
         (
             main_db.clone(),
-            state
-                .services
-                .wallet
-                .as_ref()
-                .and_then(|w| w.current_wallet_id()),
+            services.wallet.as_ref().and_then(|w| w.current_wallet_id()),
         )
     };
 
@@ -2683,8 +2535,7 @@ pub async fn get_transaction_history(
     //    (get_status() can fail and silently drop us onto the main wallet).
     // 3. Otherwise          -> the main wallet.
     let validator_wallet_id = address.as_ref().and_then(|addr| {
-        state
-            .services
+        services
             .get_validator(addr.as_str())
             .and_then(|validator| validator.wallet_id())
     });
@@ -2701,11 +2552,7 @@ pub async fn get_transaction_history(
             .map_err(|e| format!("Invalid address: {}", e))?;
         std::collections::HashSet::from([pkh])
     } else {
-        let wallet = state
-            .services
-            .wallet
-            .as_ref()
-            .ok_or("Wallet not available")?;
+        let wallet = services.wallet.as_ref().ok_or("Wallet not available")?;
 
         if !wallet.is_loaded() {
             return Err("No wallet loaded".to_string());
@@ -2722,26 +2569,35 @@ pub async fn get_transaction_history(
             || transaction_record_touches_pkhs(record, &wallet_pkhs)
     };
 
-    // One live-output scan supplies height hints, maturity and newly
-    // discovered payments. Spent transactions still resolve from the leaf.
+    // The wallet page uses the same indexed outputs as its balance. Keep
+    // live lookups for independent address and validator queries. Spent
+    // transactions and branch membership still resolve from the leaf.
     struct CollectedUtxoTx {
         creation_height: u64,
         maturity_status: Option<MaturityStatus>,
     }
     let mut collected_utxos = HashMap::new();
-    if let Ok(outputs) = blockchain.get_utxos_for_addresses(&wallet_pkhs) {
-        for utxo in outputs.into_values().flatten() {
-            let entry = collected_utxos
-                .entry(utxo.outpoint.0)
-                .or_insert(CollectedUtxoTx {
-                    creation_height: utxo.creation_height,
-                    maturity_status: None,
-                });
-            entry.maturity_status = combine_maturity_status(
-                entry.maturity_status.take(),
-                maturity_status_for_utxo(&utxo, current_leaf_height),
-            );
+    let mut collect_output = |utxo: UtxoData| {
+        let entry = collected_utxos
+            .entry(utxo.outpoint.0)
+            .or_insert(CollectedUtxoTx {
+                creation_height: utxo.creation_height,
+                maturity_status: None,
+            });
+        entry.maturity_status = combine_maturity_status(
+            entry.maturity_status.take(),
+            maturity_status_for_utxo(&utxo, current_leaf_height),
+        );
+    };
+    if let (Some(db), Some(id), None) = (&wallet_db_ref, &query_wallet_id, &address) {
+        let queries = WalletQueries::new(db.connection()).for_wallet(id);
+        for row in queries.utxos().map_err(|e| e.to_string())? {
+            if row.height.is_some() && wallet_pkhs.contains(&row.address) {
+                collect_output(row.to_utxo_data());
+            }
         }
+    } else if let Ok(outputs) = blockchain.get_utxos_for_addresses(&wallet_pkhs) {
+        outputs.into_values().flatten().for_each(collect_output);
     }
 
     if let (Some(db), Some(wallet_id)) = (wallet_db_ref.as_ref(), query_wallet_id.as_ref()) {
@@ -3147,7 +3003,18 @@ pub async fn get_transaction_detail(
     txid: String,
     address: Option<String>,
 ) -> Result<TransactionDetail, String> {
-    let wallet = state.services.wallet.as_ref();
+    wallet_read(&state, move |services| {
+        read_transaction_detail(services, txid, address)
+    })
+    .await
+}
+
+fn read_transaction_detail(
+    services: &Services,
+    txid: String,
+    address: Option<String>,
+) -> Result<TransactionDetail, String> {
+    let wallet = services.wallet.as_ref();
 
     // At least one of the normal wallet or an explicit address must be available
     let wallet_loaded = wallet.map(|w| w.is_loaded()).unwrap_or(false);
@@ -3161,8 +3028,8 @@ pub async fn get_transaction_detail(
         .try_into()
         .map_err(|_| "Invalid txid length")?;
 
-    let blockchain = state.services.blockchain();
-    let mempool = state.services.mempool();
+    let blockchain = services.blockchain();
+    let mempool = services.mempool();
     let current_leaf_height = blockchain.get_current_leaf_height();
 
     // Try to find the transaction: first in pending, then in mempool, then on chain
@@ -3878,6 +3745,69 @@ fn classify_vm_wallet_transaction(
     }
 }
 
+/// A leaf confirms its own UTXO transactions. A stem inherits the previous
+/// leaf's height, but only the following leaf confirms its transactions.
+pub(crate) fn transaction_leaf_height(
+    blockchain: &xtal::blockchain::Blockchain,
+    block: &Block,
+    tip: u64,
+) -> Option<u64> {
+    let hash = block.hash();
+    if block.is_leaf() {
+        return blockchain
+            .get_leaf_height_for_hash(&hash)
+            .filter(|&h| h <= tip);
+    }
+    finalizing_leaf_height(blockchain, &hash, tip)
+}
+
+fn finalizing_leaf_height(
+    blockchain: &xtal::blockchain::Blockchain,
+    stem_hash: &[u8; 32],
+    tip: u64,
+) -> Option<u64> {
+    if !blockchain.is_block_canonical(stem_hash) {
+        return None;
+    }
+    let previous = blockchain.get_indexed_leaf_height(stem_hash).ok()??;
+    previous.checked_add(1).filter(|&h| h <= tip)
+}
+
+/// Count the containing leaf once. Missing or future leaves have no confirmations.
+pub(crate) fn leaf_confirmations(tip: u64, leaf_height: Option<u64>) -> u32 {
+    leaf_height
+        .and_then(|height| tip.checked_sub(height))
+        .map_or(0, |age| {
+            u32::try_from(age.saturating_add(1)).unwrap_or(u32::MAX)
+        })
+}
+
+/// Leaf height at which a VM (fruit-carried) transaction was confirmed.
+///
+/// `record.confirmation` and `StoredReceipt::stem_height` are both on the
+/// stem/total axis: wallet sync records the stem's total height for VM
+/// transactions (see `process_block` in `src/wallet/sync.rs`), and receipts
+/// are stamped with the carrier stem's total height. Convert them to the
+/// leaf axis — preferably via `vm_tx_index`, which stores the finalizing
+/// leaf height directly.
+fn vm_record_leaf_height(
+    blockchain: &xtal::blockchain::Blockchain,
+    record: &TransactionRecord,
+    canonical_receipt: Option<&StoredReceipt>,
+    tip: u64,
+) -> Option<u64> {
+    if let Some(location) = blockchain.get_vm_transaction_location(&record.txid) {
+        return (location.leaf_height <= tip).then_some(location.leaf_height);
+    }
+    if let Some(stored) = canonical_receipt {
+        return finalizing_leaf_height(blockchain, &stored.stem_hash, tip);
+    }
+    // A saved total height is just a lookup hint after a reorg.
+    let block = blockchain.get_block_by_height(record.height()?).ok()??;
+    find_transaction_in_block_or_fruits(blockchain, &block, &record.txid)?;
+    transaction_leaf_height(blockchain, &block, tip)
+}
+
 fn vm_summary_from_record(
     blockchain: &xtal::blockchain::Blockchain,
     record: &TransactionRecord,
@@ -3910,21 +3840,16 @@ fn vm_summary_from_record(
         surface,
     )?;
 
-    let (confirmations, timestamp) = if let Some((ts, height)) = record.confirmation {
-        let confirmations = if height == 0 {
-            1
-        } else {
-            current_leaf_height.saturating_sub(height) as u32 + 1
-        };
-        (confirmations, ts as u64)
-    } else if let Some(stored) = canonical_receipt.as_ref() {
-        (
-            current_leaf_height.saturating_sub(stored.stem_height) as u32 + 1,
-            record.created_at as u64,
-        )
-    } else {
-        (0, record.created_at as u64)
-    };
+    let leaf_height = vm_record_leaf_height(
+        blockchain,
+        record,
+        canonical_receipt.as_ref(),
+        current_leaf_height,
+    );
+    let (confirmations, timestamp) = (
+        leaf_confirmations(current_leaf_height, leaf_height),
+        record.confirmation.map_or(record.created_at, |(ts, _)| ts) as u64,
+    );
 
     let execution_status = raw_receipt
         .map(|receipt| execution_status_label(&receipt.status))
@@ -4057,7 +3982,7 @@ fn resolve_vm_indexed_transaction_context(
         timestamp: stem_block
             .as_ref()
             .map_or(0, |block| block.header.timestamp),
-        confirmations: current_leaf_height.saturating_sub(location.leaf_height) as u32 + 1,
+        confirmations: leaf_confirmations(current_leaf_height, Some(location.leaf_height)),
         is_pending: false,
     })
 }
@@ -4077,50 +4002,31 @@ fn resolve_finalized_transaction_context(
     let block = blockchain
         .get_block_by_hash_arc(&index.block_hash)
         .map_err(|e| format!("Failed to load block: {}", e))?;
-    let Some(tx) = find_transaction_in_block_or_fruits(blockchain, block.as_ref(), txid) else {
-        return Ok(None);
-    };
-
-    Ok(Some(ResolvedTransactionContext {
-        tx,
-        block_height: Some(index.block_height),
-        block_hash: Some(hex::encode(index.block_hash)),
-        timestamp: block.header.timestamp,
-        confirmations: current_leaf_height.saturating_sub(index.block_height) as u32 + 1,
-        is_pending: false,
-    }))
-}
-
-fn context_height_for_block(
-    blockchain: &xtal::blockchain::Blockchain,
-    block: &xtal::blockchain::Block,
-    fallback_height: u64,
-) -> u64 {
-    if block.is_leaf() {
-        blockchain
-            .get_leaf_height_for_hash(&block.hash())
-            .unwrap_or(fallback_height)
-    } else {
-        fallback_height
-    }
+    // Index rebuilds can store total height. Only the canonical block
+    // determines the leaf that counts toward confirmations.
+    Ok(confirmed_record_context_from_block(
+        blockchain,
+        block,
+        txid,
+        current_leaf_height,
+    ))
 }
 
 fn confirmed_record_context_from_block(
     blockchain: &xtal::blockchain::Blockchain,
-    block: std::sync::Arc<xtal::blockchain::Block>,
+    block: Arc<Block>,
     txid: &[u8; 32],
-    fallback_height: u64,
     current_leaf_height: u64,
 ) -> Option<ResolvedTransactionContext> {
-    let tx = find_transaction_in_block_or_fruits(blockchain, block.as_ref(), txid)?;
-    let block_height = context_height_for_block(blockchain, block.as_ref(), fallback_height);
+    let tx = find_transaction_in_block_or_fruits(blockchain, &block, txid)?;
+    let block_height = transaction_leaf_height(blockchain, &block, current_leaf_height);
 
     Some(ResolvedTransactionContext {
         tx,
-        block_height: Some(block_height),
+        block_height,
         block_hash: Some(hex::encode(block.hash())),
         timestamp: block.header.timestamp,
-        confirmations: current_leaf_height.saturating_sub(block_height) as u32 + 1,
+        confirmations: leaf_confirmations(current_leaf_height, block_height),
         is_pending: false,
     })
 }
@@ -4137,37 +4043,15 @@ fn resolve_confirmed_wallet_record_context(
 
     let mut tried_hashes = HashSet::new();
 
-    if let Some(index) = blockchain
-        .get_transaction_index(txid)
-        .map_err(|e| format!("Failed to lookup transaction index: {}", e))?
-    {
-        let block = blockchain
-            .get_block_by_hash_arc(&index.block_hash)
-            .map_err(|e| format!("Failed to load indexed block: {}", e))?;
-        tried_hashes.insert(block.hash());
-        if let Some(context) = confirmed_record_context_from_block(
-            blockchain,
-            block,
-            txid,
-            index.block_height,
-            current_leaf_height,
-        ) {
-            return Ok(Some(context));
-        }
-    }
-
+    // The transaction index was already checked by resolve_transaction_context.
     if let Some(block) = blockchain
         .get_block_by_leaf_height(record_height)
         .map_err(|e| format!("Failed to get block by leaf height: {}", e))?
     {
         if tried_hashes.insert(block.hash()) {
-            if let Some(context) = confirmed_record_context_from_block(
-                blockchain,
-                block,
-                txid,
-                record_height,
-                current_leaf_height,
-            ) {
+            if let Some(context) =
+                confirmed_record_context_from_block(blockchain, block, txid, current_leaf_height)
+            {
                 return Ok(Some(context));
             }
         }
@@ -4178,13 +4062,9 @@ fn resolve_confirmed_wallet_record_context(
         .map_err(|e| format!("Failed to get block by total height: {}", e))?
     {
         if tried_hashes.insert(block.hash()) {
-            if let Some(context) = confirmed_record_context_from_block(
-                blockchain,
-                block,
-                txid,
-                record_height,
-                current_leaf_height,
-            ) {
+            if let Some(context) =
+                confirmed_record_context_from_block(blockchain, block, txid, current_leaf_height)
+            {
                 return Ok(Some(context));
             }
         }
@@ -4221,7 +4101,7 @@ fn resolve_utxo_transaction_context(
         block_height: Some(creation_height),
         block_hash: Some(hex::encode(block.hash())),
         timestamp: block.header.timestamp,
-        confirmations: current_leaf_height.saturating_sub(creation_height) as u32 + 1,
+        confirmations: leaf_confirmations(current_leaf_height, Some(creation_height)),
         is_pending: false,
     }))
 }
@@ -4546,16 +4426,8 @@ pub(crate) fn get_wallet_addresses(
                     addresses.insert(addr.clone());
                     continue;
                 }
-                // Otherwise compute from public key
-                if let Ok(pk_bytes) = hex::decode(&key.public_key_hex) {
-                    if pk_bytes.len() == 32 {
-                        if let Ok(pk_array) = <[u8; 32]>::try_from(pk_bytes.as_slice()) {
-                            if let Ok(vk) = VerifyingKey::from_bytes(&pk_array) {
-                                let pkh = hash_public_key(&vk);
-                                addresses.insert(format_utxo_address(&pkh));
-                            }
-                        }
-                    }
+                if let Some(pkh) = key.public_key_hash() {
+                    addresses.insert(format_utxo_address(&pkh));
                 }
             }
         }
@@ -4586,7 +4458,7 @@ pub(crate) fn get_wallet_addresses(
     Ok(addresses)
 }
 
-fn key_type_belongs_to_wallet_scope(wallet_type: WalletType, key_type: KeyType) -> bool {
+pub(crate) fn key_type_belongs_to_wallet_scope(wallet_type: WalletType, key_type: KeyType) -> bool {
     wallet_type == WalletType::Validator || key_type != KeyType::Staking
 }
 
@@ -4668,26 +4540,26 @@ pub async fn export_wallet(
 pub async fn get_vm_account_balance(
     state: State<'_, AppState>,
 ) -> Result<VmAccountBalance, String> {
-    let wallet = loaded_wallet(&state)?;
-    let accounts = wallet
-        .vm_accounts(
-            state.services.blockchain().as_ref(),
-            state.services.mempool(),
-        )
-        .map_err(|e| e.to_string())?;
+    wallet_read(&state, |services| {
+        let wallet = loaded_wallet_from_services(services)?;
+        let accounts = wallet
+            .vm_accounts(services.blockchain().as_ref(), services.mempool())
+            .map_err(|e| e.to_string())?;
 
-    Ok(VmAccountBalance {
-        balance: accounts
-            .iter()
-            .fold(0u64, |sum, account| sum.saturating_add(account.balance))
-            .into(),
-        nonce: accounts
-            .iter()
-            .map(|account| account.nonce)
-            .max()
-            .unwrap_or(0),
-        currency: "XTAL".to_string(),
+        Ok(VmAccountBalance {
+            balance: accounts
+                .iter()
+                .fold(0u64, |sum, account| sum.saturating_add(account.balance))
+                .into(),
+            nonce: accounts
+                .iter()
+                .map(|account| account.nonce)
+                .max()
+                .unwrap_or(0),
+            currency: "XTAL".to_string(),
+        })
     })
+    .await
 }
 
 /// Get VM transaction history with server-side filtering and proper pagination.
@@ -4703,27 +4575,30 @@ pub async fn get_vm_transaction_history(
     wallet_id: Option<String>,
     address: Option<String>,
 ) -> Result<TransactionHistoryResponse, String> {
+    wallet_read(&state, move |services| {
+        read_vm_transaction_history(services, limit, offset, wallet_id, address)
+    })
+    .await
+}
+
+fn read_vm_transaction_history(
+    services: &Services,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    wallet_id: Option<String>,
+    address: Option<String>,
+) -> Result<TransactionHistoryResponse, String> {
     let limit = limit.unwrap_or(50);
     let offset = offset.unwrap_or(0);
-    let mempool = state.services.mempool();
-    let blockchain = state.services.blockchain();
+    let mempool = services.mempool();
+    let blockchain = services.blockchain();
     let current_leaf_height = blockchain.get_current_leaf_height();
 
     let query_wallet_id = wallet_id
-        .or_else(|| {
-            state
-                .services
-                .wallet
-                .as_ref()
-                .and_then(|w| w.current_wallet_id())
-        })
+        .or_else(|| services.wallet.as_ref().and_then(|w| w.current_wallet_id()))
         .ok_or("No wallet ID available")?;
 
-    let wallet = state
-        .services
-        .wallet
-        .as_ref()
-        .ok_or("Wallet not available")?;
+    let wallet = services.wallet.as_ref().ok_or("Wallet not available")?;
     let db = wallet.database().ok_or("Wallet database not available")?;
     let queries = WalletQueries::new(db.connection()).for_wallet(query_wallet_id.as_str());
     // One account's history classifies every transaction against that
@@ -4819,29 +4694,29 @@ pub async fn generate_vm_address(state: State<'_, AppState>) -> Result<String, S
 /// wallet-owned PKH that currently has account-state in the MPT.
 #[tauri::command]
 pub async fn get_vm_addresses(state: State<'_, AppState>) -> Result<Vec<VmAddressInfo>, String> {
-    let wallet = loaded_wallet(&state)?;
-    let wallet_id = wallet.current_wallet_id().ok_or("No wallet ID available")?;
-    let db = wallet.database().ok_or("Wallet database not available")?;
-    let queries = WalletQueries::new(db.connection());
+    wallet_read(&state, |services| {
+        let wallet = loaded_wallet_from_services(services)?;
+        let wallet_id = wallet.current_wallet_id().ok_or("No wallet ID available")?;
+        let db = wallet.database().ok_or("Wallet database not available")?;
+        let queries = WalletQueries::new(db.connection());
 
-    let owned_pkhs = wallet_owned_pkhs_from_queries(&queries, &wallet_id)?;
-    let accounts = wallet
-        .vm_accounts(
-            state.services.blockchain().as_ref(),
-            state.services.mempool(),
-        )
-        .map_err(|e| e.to_string())?;
-    let next_vm_account_index = queries
-        .get_key_indices(&wallet_id)
-        .map_err(|e| format!("Failed to get wallet key indices: {}", e))?
-        .map(|indices| indices.next_vm_account_index)
-        .unwrap_or(0);
+        let owned_pkhs = wallet_owned_pkhs_from_queries(&queries, &wallet_id)?;
+        let accounts = wallet
+            .vm_accounts(services.blockchain().as_ref(), services.mempool())
+            .map_err(|e| e.to_string())?;
+        let next_vm_account_index = queries
+            .get_key_indices(&wallet_id)
+            .map_err(|e| format!("Failed to get wallet key indices: {}", e))?
+            .map(|indices| indices.next_vm_account_index)
+            .unwrap_or(0);
 
-    Ok(merge_vm_address_catalog(
-        &owned_pkhs,
-        &accounts,
-        next_vm_account_index,
-    ))
+        Ok(merge_vm_address_catalog(
+            &owned_pkhs,
+            &accounts,
+            next_vm_account_index,
+        ))
+    })
+    .await
 }
 
 /// A prepared VM transfer sweep: validated inputs plus the per-account legs.
@@ -4878,8 +4753,11 @@ fn vm_transfer_request(
 pub(crate) fn loaded_wallet<'a>(
     state: &'a State<'_, AppState>,
 ) -> Result<&'a Arc<WalletManager>, String> {
-    let wallet = state
-        .services
+    loaded_wallet_from_services(&state.services)
+}
+
+fn loaded_wallet_from_services(services: &Services) -> Result<&Arc<WalletManager>, String> {
+    let wallet = services
         .wallet
         .as_ref()
         .ok_or("Wallet manager not available")?;
@@ -5117,6 +4995,22 @@ mod tests {
     use xtal::vm::{ContractEvent, PendingWithdrawal};
     use xtal::wallet::vm_sweep::PlannedSweepLeg;
 
+    #[test]
+    fn leaf_confirmations_count_from_leaf_height_only() {
+        // Tip is leaf 12, transaction confirmed at leaf 10: 3 leaf
+        // confirmations, regardless of how many stems sit between them
+        // (total height would be higher and must never be subtracted).
+        assert_eq!(leaf_confirmations(12, Some(10)), 3);
+        assert_eq!(leaf_confirmations(10, Some(10)), 1);
+        assert_eq!(leaf_confirmations(0, Some(0)), 1);
+        // Leaf position unresolvable: report 0, never guess from a total height.
+        assert_eq!(leaf_confirmations(12, None), 0);
+        // Neither a future leaf nor an unresolved total height counts.
+        assert_eq!(leaf_confirmations(5, Some(9)), 0);
+        assert_eq!(leaf_confirmations(23_222, Some(663_591)), 0);
+        assert_eq!(leaf_confirmations(u64::MAX, Some(0)), u32::MAX);
+    }
+
     fn history_leaf(extranonce: u64, timestamp: u64) -> Arc<Block> {
         use xtal::blockchain::BlockType;
         use xtal::transaction::coinbase::{create_coinbase_input, CoinbaseTransaction};
@@ -5273,6 +5167,24 @@ mod tests {
     }
 
     #[test]
+    fn utxo_history_counts_only_leaves_across_long_stem_runs() {
+        let leaf = history_leaf(2, 200);
+        for tx in &leaf.transactions {
+            let txid = tx.id().unwrap();
+            // A legacy total height can even be below today's leaf tip.
+            // Only the leaf containing this transaction can establish depth.
+            let included = find_utxo_inclusion(&txid, 200, [176, 42], |h| match h {
+                176 => Some(history_leaf(1, 100)),
+                42 => Some(leaf.clone()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(included.height, 42);
+            assert_eq!(included.confirmations, 159);
+        }
+    }
+
+    #[test]
     fn discovered_standard_transaction_with_change_is_a_send() {
         let leaf = history_leaf(2, 200);
         let tx = &leaf.transactions[1]; // 102 shards returned as change
@@ -5391,6 +5303,18 @@ mod tests {
         assert_eq!(status.kind.as_deref(), Some("unstake_release"));
         assert_eq!(status.phase.as_deref(), Some("locked"));
         assert!(status.blocks_until_mature > 0);
+    }
+
+    fn classify_wallet_balance(
+        utxos: &HashMap<[u8; 20], Vec<UtxoData>>,
+        spend_pkhs: &HashSet<[u8; 20]>,
+        spent: &HashSet<([u8; 32], u16)>,
+        height: u64,
+    ) -> xtal::wallet::balance::BalanceTotals {
+        let mut snapshot = xtal::wallet::balance::WalletSnapshot::default();
+        snapshot.utxos = utxos.clone();
+        snapshot.leaf_height = height;
+        snapshot.projected_balance(spend_pkhs, spent)
     }
 
     #[test]

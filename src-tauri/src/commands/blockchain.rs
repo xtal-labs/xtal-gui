@@ -31,9 +31,9 @@ use xtal::transaction::Transaction;
 
 use crate::commands::tx_detail_utils::extract_transaction_details;
 use crate::commands::wallet::{
-    build_transaction_detail_response, find_transaction_in_block_or_fruits,
-    resolve_transaction_context, MaturityStatus, TransactionDetail, TransactionDetailParts,
-    TransactionReceiptDetail,
+    build_transaction_detail_response, find_transaction_in_block_or_fruits, leaf_confirmations,
+    resolve_transaction_context, transaction_leaf_height, MaturityStatus, TransactionDetail,
+    TransactionDetailParts, TransactionReceiptDetail,
 };
 use crate::state::AppState;
 
@@ -705,7 +705,6 @@ pub async fn get_transaction_detail_explorer(
     block_hash: Option<String>,
 ) -> Result<Option<TransactionDetail>, String> {
     let blockchain = state.services.blockchain();
-    let leaf_index = build_leaf_index(blockchain);
     let txid_bytes = parse_hash(&txid)?;
     let txid_hex = hex::encode(txid_bytes);
     let current_leaf_height = blockchain.get_current_leaf_height();
@@ -725,14 +724,12 @@ pub async fn get_transaction_detail_explorer(
                 Ok(None) => return Ok(None),
                 Err(e) => return Err(format!("Failed to get block: {}", e)),
             };
-            let leaf_height = resolve_leaf_height(blockchain, &block, &leaf_index);
+            let leaf_height = transaction_leaf_height(blockchain, &block, current_leaf_height);
             let Some(tx) = find_transaction_in_block_or_fruits(blockchain, &block, &txid_bytes)
             else {
                 return Ok(None);
             };
-            let confirmations = leaf_height
-                .map(|height| current_leaf_height.saturating_sub(height) as u32 + 1)
-                .unwrap_or(0);
+            let confirmations = leaf_confirmations(current_leaf_height, leaf_height);
             (
                 tx,
                 Some(cleaned),

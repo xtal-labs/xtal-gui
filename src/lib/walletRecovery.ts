@@ -2,6 +2,7 @@
 export interface WalletSyncStatus {
   currentHeight: number;
   targetHeight: number;
+  isSyncing: boolean;
   recovery: {
     running: boolean;
     phase: string;

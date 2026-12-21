@@ -38,6 +38,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Progress } from "@/components/ui/progress";
+import { recoveryProgress, type WalletSyncStatus } from "@/lib/walletRecovery";
 import { AmountDisplay, StatusBadge, TransactionList } from "@/components/common";
 import { TourButton } from "@/components/Tour";
 import { walletChapter } from "@/components/Tour/chapters/wallet";
@@ -205,6 +207,7 @@ export default function Wallet() {
 
   // UI state
   const [isLoading, setIsLoading] = useState(false);
+  const [walletSync, setWalletSync] = useState<WalletSyncStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [activeSubTab, setActiveSubTab] = useState<WalletSubTab>("utxo");
@@ -421,6 +424,48 @@ export default function Wallet() {
       refreshVmData();
     }
   }, [activeSubTab, isLoaded, refreshVmData]);
+
+  // Wallet scan progress: poll the sync service (cheap cursor read) rather
+  // than re-deriving balances, so the page shows how far the initial scan /
+  // catch-up has gotten without freezing on a getwalletinfo-style pass.
+  useEffect(() => {
+    if (!isLoaded) {
+      setWalletSync(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let wasSyncing = false;
+    const poll = async () => {
+      try {
+        const next = await tauriCommand<WalletSyncStatus>("get_wallet_sync_status");
+        if (cancelled) return;
+        const syncing = next.isSyncing || next.recovery.running;
+        if (wasSyncing && !syncing) void refreshWalletData();
+        wasSyncing = syncing;
+        setWalletSync((prev) =>
+          prev &&
+          prev.currentHeight === next.currentHeight &&
+          prev.targetHeight === next.targetHeight &&
+          prev.isSyncing === next.isSyncing &&
+          prev.recovery.running === next.recovery.running &&
+          prev.recovery.phase === next.recovery.phase &&
+          prev.recovery.pass === next.recovery.pass &&
+          prev.recovery.derivedKeys === next.recovery.derivedKeys
+            ? prev
+            : next,
+        );
+      } catch {
+        // Sync service still starting (or wallet switched); keep last known.
+      }
+      if (!cancelled) timer = setTimeout(poll, 2000);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isLoaded, walletName, refreshWalletData]);
 
   const handleGenerateVmAddress = async () => {
     try {
@@ -1366,6 +1411,33 @@ export default function Wallet() {
         <div className="flex items-center gap-2 text-destructive text-sm bg-destructive/10 p-3 chamfered-sm">
           <AlertCircle className="h-4 w-4" />
           {error}
+        </div>
+      )}
+
+      {walletSync && (walletSync.isSyncing || walletSync.recovery.running) && (
+        <div className="space-y-2 p-3 bg-muted/50 chamfered-sm" aria-live="polite">
+          <div className="flex items-center justify-between text-sm">
+            <span className="font-heading tracking-wide text-foreground-secondary">
+              {walletSync.recovery.running
+                ? recoveryProgress(walletSync)
+                : "Scanning wallet history…"}
+            </span>
+            <span className="font-mono text-xs text-foreground-muted">
+              {walletSync.currentHeight.toLocaleString()} /{" "}
+              {walletSync.targetHeight.toLocaleString()}
+            </span>
+          </div>
+          <Progress
+            value={
+              walletSync.targetHeight > 0
+                ? (walletSync.currentHeight / walletSync.targetHeight) * 100
+                : 0
+            }
+            showValue
+          />
+          <p className="text-xs text-foreground-muted">
+            Balances and history are incomplete until the scan reaches the tip.
+          </p>
         </div>
       )}
 

@@ -3,6 +3,7 @@
 //! This module handles wallet-specific GUI events via Tauri.
 //! Node-level events (blocks, mining, sync, peers) are handled via WebSocket.
 
+use crate::commands::wallet::key_type_belongs_to_wallet_scope;
 use xtal::shards::Shards;
 
 #[cfg(debug_assertions)]
@@ -64,7 +65,7 @@ use xtal::blockchain::Block;
 use xtal::crypto::hash_public_key;
 use xtal::node::services::Services;
 use xtal::script::extract_pkh_from_script;
-use xtal::wallet::database::models::{KeyType, WalletType};
+use xtal::wallet::database::models::WalletType;
 use xtal::wallet::database::queries::WalletQueries;
 use xtal::wallet::sync::WalletSyncEvent;
 
@@ -408,21 +409,9 @@ pub(crate) fn get_wallet_pkh_set(
                     }
                 }
 
-                let Ok(pk_bytes) = hex::decode(&key.public_key_hex) else {
-                    continue;
-                };
-                if pk_bytes.len() != 32 {
-                    continue;
+                if let Some(pkh) = key.public_key_hash() {
+                    pkhs.insert(pkh);
                 }
-
-                let Ok(pk_array) = <[u8; 32]>::try_from(pk_bytes.as_slice()) else {
-                    continue;
-                };
-                let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&pk_array) else {
-                    continue;
-                };
-
-                pkhs.insert(hash_public_key(&vk));
             }
         }
     }
@@ -459,8 +448,4 @@ pub(crate) fn get_wallet_pkh_set(
     }
 
     Ok(pkhs)
-}
-
-fn key_type_belongs_to_wallet_scope(wallet_type: WalletType, key_type: KeyType) -> bool {
-    wallet_type == WalletType::Validator || key_type != KeyType::Staking
 }
