@@ -11,7 +11,14 @@ export function javascript() {
     modernTargets: browsers,
     renderLegacyChunks: false, // WebKit 611 already loads ES modules.
     modernPolyfills: true,
-    additionalModernPolyfills: [path.resolve(import.meta.dirname, 'random-uuid.js')],
+    // Detection only covers what the current dependencies use. Always ship the
+    // APIs the release check relies on, so a dependency update cannot drop one.
+    additionalModernPolyfills: [
+      'core-js/modules/es.object.has-own.js',
+      'core-js/modules/es.array.at.js',
+      'core-js/modules/web.structured-clone.js',
+      path.resolve(import.meta.dirname, 'random-uuid.js'),
+    ],
   });
 }
 
