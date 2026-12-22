@@ -1,7 +1,9 @@
-import { Download, Send, Pickaxe, Lock, Unlock, FileCode, ArrowRightLeft, LogOut, Upload } from "lucide-react";
+import { Download, Send, Pickaxe, Lock, Unlock, FileCode, ArrowRightLeft, LogOut, Upload, Clock } from "lucide-react";
 import { AmountDisplay } from "./AmountDisplay";
 import { Badge } from "@/components/ui/badge";
 import { formatTimeAgo, cn, toShards, absShards, type ShardAmount } from "@/lib/utils";
+import { useConsensusParams } from "@/hooks/useConsensusParams";
+import { leavesUntilMature } from "@/lib/maturity";
 import type { Transaction } from "@/types";
 
 interface TransactionRowProps {
@@ -97,6 +99,8 @@ export function TransactionRow({ transaction, onClick, isSelected, walletType, s
   const label = getTransactionLabel(transaction.txType, transaction.amount, walletType);
   const executionBadge = getExecutionStatusBadge(transaction.executionStatus);
 
+  const immatureLeaves = leavesUntilMature(transaction, useConsensusParams());
+
   // Suppress VM execution status badge on UTXO surface — UTXO records
   // lack VM receipt data, so "pending_execution" gets stuck indefinitely.
   const showExecutionBadge = surface !== "utxo" && executionBadge;
@@ -143,6 +147,11 @@ export function TransactionRow({ transaction, onClick, isSelected, walletType, s
         <p className="text-xs text-foreground-muted font-mono">
           {transaction.confirmations === 0 ? (
             <span className="text-warning">Pending</span>
+          ) : immatureLeaves !== null ? (
+            <span className="text-warning flex items-center justify-end gap-1">
+              <Clock className="h-3 w-3" />
+              Immature ({immatureLeaves.toLocaleString()})
+            </span>
           ) : (
             `${transaction.confirmations} conf`
           )}

@@ -31,6 +31,8 @@ import {
 } from "@/components/common/TransactionDetailPrimitives";
 import { cn, formatTimeAgo, formatBytes, formatGas, toShards, absShards, type ShardAmount } from "@/lib/utils";
 import { getFruitColor } from "@/lib/fruitColors";
+import { useConsensusParams } from "@/hooks/useConsensusParams";
+import { leavesUntilMature } from "@/lib/maturity";
 import type { TransactionDetail, UTXODetail, VMDetail } from "@/types";
 
 interface TransactionDetailPanelProps {
@@ -322,6 +324,7 @@ function UtxoDetailBody({
 }) {
   const flowConfig = getFlowSectionConfig(detail.txType);
   const pending = detail.confirmations === 0;
+  const immatureLeaves = leavesUntilMature(detail, useConsensusParams());
 
   return (
     <>
@@ -441,6 +444,15 @@ function UtxoDetailBody({
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {immatureLeaves !== null && (
+        <div className="chamfered-sm border border-warning/30 bg-warning/10 px-4 py-3">
+          <p className="text-xs text-warning">
+            {detail.txType === "unstake" ? "Unstaked funds spendable" : "Spendable"} in{" "}
+            {immatureLeaves.toLocaleString()} {immatureLeaves === 1 ? "leaf" : "leaves"}.
+          </p>
         </div>
       )}
     </>
