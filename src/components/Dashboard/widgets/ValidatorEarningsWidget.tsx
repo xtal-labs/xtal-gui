@@ -17,10 +17,9 @@ interface CachedEarnings {
 }
 
 /**
- * get_validator_earnings scans the full chain (0..=height) — expensive.
+ * get_validator_earnings totals the rewards the validator wallet recorded.
  * Module-level cache keyed by validator address so tab switches and remounts
- * never re-scan; only the explicit refresh button does. Never wire this to
- * refreshTrigger.
+ * reuse the figure; the refresh button re-reads it.
  */
 const earningsCache = new Map<string, CachedEarnings>();
 
@@ -90,7 +89,7 @@ export default function ValidatorEarningsWidget({ size, shellProps }: WidgetProp
       ) : (
         <>
           <div className={cn("font-heading font-bold tabular-nums", VALUE_SIZE_CLASSES[size])}>
-            {formatXtal(earnings.fruitRewards)}
+            {formatXtal(earnings.totalEarned)}
           </div>
           <p className="text-xs text-foreground-muted mt-1 font-mono">
             Fruit reward
@@ -114,7 +113,7 @@ export default function ValidatorEarningsWidget({ size, shellProps }: WidgetProp
             className="h-6 px-1.5 text-xs text-foreground-muted hover:text-foreground shrink-0"
           >
             <RefreshCw className={cn("h-3 w-3 mr-1", isLoading && "animate-spin")} />
-            Rescan
+            Refresh
           </Button>
         </div>
       )}

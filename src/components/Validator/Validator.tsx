@@ -881,7 +881,7 @@ export default function Validator() {
       fetchTransactions();
       fetchProductionStats();
 
-      // Throttle earnings refresh to once per 60s (expensive blockchain scan)
+      // Earnings only move when a leaf lands, so once per 60s is plenty
       const now = Date.now();
       if (now - lastEarningsFetchRef.current > 60_000) {
         lastEarningsFetchRef.current = now;

@@ -12,6 +12,7 @@ use tauri::State;
 
 use xtal::address_format::parse_address_input;
 use xtal::config::{ValidatorConfig, CONTRACT_ADDRESS};
+use xtal::fruit::codec::Decode;
 use xtal::fruit::production::{
     build_fruit_difficulty_report, FruitDifficultyInfo, FruitDifficultyRequest,
 };
@@ -19,16 +20,18 @@ use xtal::fruit::spec::get_fruits_by_stake_requirement;
 use xtal::fruit::FruitType;
 use xtal::interfaces::validator::ProductionResult;
 use xtal::interfaces::{ChainDataProvider, UtxoData};
-use xtal::transaction::CurrencyType;
+use xtal::script::parse_stake_or_unstake_script;
+use xtal::transaction::{CurrencyType, Transaction};
 use xtal::validator::{
     classify_validator_utxo, ValidatorBalance, ValidatorService, ValidatorUtxoClass,
 };
 use xtal::vm::cage_contract::CAGE_CONTRACT_ADDRESS;
-use xtal::wallet::database::models::WalletType;
+use xtal::wallet::database::models::{TransactionRecord, TransactionType, WalletType};
+use xtal::wallet::database::queries::WalletQueries;
 use xtal::wallet::WalletManager;
 
 use crate::commands::contract::decode_hex_address;
-use crate::commands::wallet::{wallet_from_mnemonic_impl, FeeEstimate};
+use crate::commands::wallet::{wallet_from_mnemonic_impl, wallet_read, FeeEstimate};
 use crate::state::AppState;
 
 /// Per-fruit production statistics
@@ -885,90 +888,74 @@ pub async fn get_network_validator_stats(
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidatorEarnings {
     pub validator_address: String,
+    /// Fruit rewards, which the chain pays out already staked.
     pub total_earned: Shards,
-    pub leaf_mining: Shards,
-    pub stem_credits: Shards,
-    pub fruit_rewards: Shards,
+    /// Coinbases that paid at least one of them.
     pub coinbase_count: u64,
 }
 
 /// Get validator earnings from coinbase rewards
 ///
-/// Scans blockchain history to calculate total earnings for a validator address.
+/// Sums the validator wallet's own records. Reading the validator's history
+/// saves each reward there, so no chain scan is needed.
 #[tauri::command]
 pub async fn get_validator_earnings(
     state: State<'_, AppState>,
     address: String,
 ) -> Result<ValidatorEarnings, String> {
-    use xtal::address_format::parse_address_input;
-    use xtal::script::{extract_pkh_from_script, parse_stake_or_unstake_script};
-    use xtal::transaction::Transaction;
-
-    // Parse validator address to PKH
     let validator_pkh =
         parse_address_input(&address).map_err(|e| format!("Invalid address: {}", e))?;
+    wallet_read(&state, move |services| {
+        // Main and validator wallets share one registry, keyed by wallet id.
+        let wallet_id = services
+            .get_validator(&address)
+            .and_then(|validator| validator.wallet_id())
+            .ok_or_else(|| format!("Validator not found: {}", address))?;
+        let db = services
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.database())
+            .ok_or("Wallet database not available")?;
+        let records = WalletQueries::new(db.connection())
+            .for_wallet(wallet_id)
+            .list_all_confirmed()
+            .map_err(|e| format!("Failed to read validator rewards: {}", e))?;
+        staking_earnings(address, &validator_pkh, &records)
+    })
+    .await
+}
 
-    let blockchain = state.services.blockchain();
-    let current_height = blockchain.get_current_height();
-
-    let mut total_earned: u64 = 0;
-    let mut leaf_mining: u64 = 0;
-    let mut stem_credits: u64 = 0;
-    let mut fruit_rewards: u64 = 0;
-    let mut coinbase_count: u64 = 0;
-
-    // Scan through all blocks
-    for height in 0..=current_height {
-        if let Ok(Some(block)) = blockchain.get_block_by_height(height) {
-            for tx in &block.transactions {
-                if let Transaction::Coinbase(coinbase) = tx {
-                    let mut found_in_block = false;
-
-                    // Check primary output (leaf miner)
-                    if let Some(pkh) = extract_pkh_from_script(&coinbase.output().script_pubkey) {
-                        if pkh == validator_pkh {
-                            leaf_mining += coinbase.output().amount;
-                            total_earned += coinbase.output().amount;
-                            found_in_block = true;
-                        }
-                    }
-
-                    // Check stem outputs (stem work credits)
-                    for output in coinbase.stem_outputs() {
-                        if let Some(pkh) = extract_pkh_from_script(&output.script_pubkey) {
-                            if pkh == validator_pkh {
-                                stem_credits += output.amount;
-                                total_earned += output.amount;
-                                found_in_block = true;
-                            }
-                        }
-                    }
-
-                    // Check fruit outputs (auto-staked validator rewards)
-                    for output in coinbase.fruit_outputs() {
-                        if let Some(info) = parse_stake_or_unstake_script(&output.script_pubkey) {
-                            if info.owner == validator_pkh {
-                                fruit_rewards += output.amount;
-                                total_earned += output.amount;
-                                found_in_block = true;
-                            }
-                        }
-                    }
-
-                    if found_in_block {
-                        coinbase_count += 1;
-                    }
-                }
-            }
+/// Total the staked coinbase outputs in `records` owned by `validator_pkh`.
+/// The script tells them from leaf and stem rewards, which a miner can also
+/// send to this address without staking having earned them.
+fn staking_earnings(
+    validator_address: String,
+    validator_pkh: &[u8; 20],
+    records: &[TransactionRecord],
+) -> Result<ValidatorEarnings, String> {
+    let mut total_earned = 0u64;
+    let mut coinbase_count = 0;
+    for record in records {
+        if record.tx_type != TransactionType::Coinbase {
+            continue;
         }
+        let tx = Transaction::decode(&mut record.raw_tx.as_slice())
+            .map_err(|e| format!("Unreadable coinbase {}: {}", hex::encode(record.txid), e))?;
+        let earned = tx
+            .utxo_outputs()
+            .into_iter()
+            .filter(|output| {
+                parse_stake_or_unstake_script(&output.script_pubkey)
+                    .is_some_and(|info| info.is_stake && info.owner == *validator_pkh)
+            })
+            .fold(0u64, |sum, output| sum.saturating_add(output.amount));
+        total_earned = total_earned.saturating_add(earned);
+        coinbase_count += u64::from(earned > 0);
     }
 
     Ok(ValidatorEarnings {
-        validator_address: address,
+        validator_address,
         total_earned: total_earned.into(),
-        leaf_mining: leaf_mining.into(),
-        stem_credits: stem_credits.into(),
-        fruit_rewards: fruit_rewards.into(),
         coinbase_count,
     })
 }
@@ -1114,15 +1101,20 @@ pub async fn get_fruit_production_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{fruit_production_stats, mature_stake_amount, validator_balance_info};
+    use super::{
+        fruit_production_stats, mature_stake_amount, staking_earnings, validator_balance_info,
+        TransactionRecord, TransactionType,
+    };
     use std::collections::BTreeMap;
     use xtal::config::CONTRACT_ADDRESS;
+    use xtal::fruit::codec::Encode;
     use xtal::fruit::spec::get_spec;
     use xtal::fruit::FruitType;
     use xtal::interfaces::UtxoData;
-    use xtal::script::create_stake_script_with_duration;
+    use xtal::script::{create_stake_script_with_duration, p2pkh_script_pubkey};
     use xtal::shards::Shards;
-    use xtal::transaction::{CurrencyType, TxOut};
+    use xtal::transaction::coinbase::{create_coinbase_input, CoinbaseTransaction};
+    use xtal::transaction::{CurrencyType, Transaction, TxOut};
     use xtal::validator::ValidatorBalance;
 
     const LOCK: u64 = 12;
@@ -1143,6 +1135,73 @@ mod tests {
             is_withdrawal: false,
             is_staking: true,
         }
+    }
+
+    #[test]
+    fn earnings_count_only_staked_coinbase_rewards() {
+        let other = [9; 20];
+        let pay = |pkh: [u8; 20], amount| TxOut {
+            amount,
+            currency: CurrencyType::XTAL,
+            script_pubkey: p2pkh_script_pubkey(&pkh),
+        };
+        let stake = |pkh: [u8; 20], contract: [u8; 20], amount| TxOut {
+            script_pubkey: create_stake_script_with_duration(&pkh, &contract, amount, LOCK),
+            ..pay(pkh, amount)
+        };
+        let record = |height, output, stem_outputs, fruit_outputs| {
+            let tx = Transaction::Coinbase(CoinbaseTransaction::MultiSplit {
+                coinbase_input: create_coinbase_input(height, 0, None),
+                output,
+                stem_outputs,
+                fruit_outputs,
+            });
+            TransactionRecord {
+                txid: tx.id().unwrap(),
+                raw_tx: tx.encode(),
+                tx_type: TransactionType::Coinbase,
+                amount: 0,
+                fee: None,
+                to_address: None,
+                memo: None,
+                created_at: 1,
+                confirmation: Some((1, height)),
+                expires_at: None,
+                priority: None,
+                input_details: None,
+                execution_status: None,
+            }
+        };
+        let mut records = vec![
+            // Someone else's leaf carrying our fruits, one of them sponsored.
+            record(
+                1,
+                pay(other, 500),
+                vec![],
+                vec![
+                    stake(OWNER, CONTRACT_ADDRESS, 7),
+                    stake(other, CONTRACT_ADDRESS, 8),
+                    stake(OWNER, SPONSORED, 2),
+                ],
+            ),
+            // Mined straight to the validator address, with one of our fruits.
+            record(
+                2,
+                pay(OWNER, 500),
+                vec![pay(OWNER, 30)],
+                vec![stake(OWNER, CONTRACT_ADDRESS, 9)],
+            ),
+            // Mining income alone is not staking income.
+            record(3, pay(OWNER, 500), vec![pay(OWNER, 30)], vec![]),
+        ];
+
+        let earned = staking_earnings("v".into(), &OWNER, &records).unwrap();
+        assert_eq!(earned.total_earned, Shards(18));
+        assert_eq!(earned.coinbase_count, 2);
+
+        // An unreadable row is an error, never a smaller total.
+        records[0].raw_tx.clear();
+        assert!(staking_earnings("v".into(), &OWNER, &records).is_err());
     }
 
     /// The library sorts the outputs. This maps its figures onto the card's

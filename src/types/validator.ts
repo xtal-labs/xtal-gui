@@ -92,14 +92,11 @@ export interface NetworkValidatorStats {
   validatorCount: number;
 }
 
-/** Validator earnings from coinbase rewards */
+/** Staking income: fruit rewards, which arrive already staked */
 export interface ValidatorEarnings {
   validatorAddress: string;
   totalEarned: string; // In shards
-  leafMining: string; // In shards
-  stemCredits: string; // In shards
-  fruitRewards: string; // In shards (auto-staked validator rewards)
-  coinbaseCount: number;
+  coinbaseCount: number; // Coinbases that paid a fruit reward
 }
 
 /** Stake a validator holds on one non-canonical ("sponsored") contract. */
