@@ -67,7 +67,6 @@ export interface BestLeafInfo {
 export type SyncPhase =
   | "Idle"
   | "SyncingHeaders"
-  | "SyncingStemBodies"
   | "SyncingFruitHeaders"
   | "SyncingLeaves"
   | "DownloadingState"

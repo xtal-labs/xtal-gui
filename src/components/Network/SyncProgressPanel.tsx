@@ -1,7 +1,6 @@
 import React from "react";
 import {
   FileStack,
-  GitBranch,
   Cherry,
   Leaf,
   Database,
@@ -24,19 +23,13 @@ interface SyncProgressPanelProps {
   progress: SyncProgress;
 }
 
-// Phase-specific colors: Headers=gray, Stems=yellow, Fruits=green, Leaves=blue
+// Phase-specific colors: Headers=gray, Fruits=green, Leaves=blue
 const PHASE_COLORS: Record<string, { bg: string; text: string; completedBg: string; completedText: string }> = {
   SyncingHeaders: {
     bg: "bg-foreground-muted/20",
     text: "text-foreground-muted",
     completedBg: "bg-foreground-muted/30",
     completedText: "text-foreground-secondary",
-  },
-  SyncingStemBodies: {
-    bg: "bg-warning/20",
-    text: "text-warning",
-    completedBg: "bg-warning/30",
-    completedText: "text-warning",
   },
   SyncingFruitHeaders: {
     bg: "bg-success/20",
@@ -74,25 +67,18 @@ const FULL_SYNC_PHASES: SyncPhaseInfo[] = [
     order: 1,
   },
   {
-    id: "SyncingStemBodies",
-    label: "STEMS",
-    shortLabel: "STEMS",
-    description: "Downloading stem blocks",
-    order: 2,
-  },
-  {
     id: "SyncingFruitHeaders",
     label: "FRUITS",
     shortLabel: "FRUITS",
-    description: "Validating fruit headers",
-    order: 3,
+    description: "Downloading fruit headers",
+    order: 2,
   },
   {
     id: "SyncingLeaves",
     label: "LEAVES",
     shortLabel: "LEAVES",
     description: "Processing leaf blocks",
-    order: 4,
+    order: 3,
   },
 ];
 
@@ -106,39 +92,31 @@ const STATE_SYNC_PHASES: SyncPhaseInfo[] = [
     order: 1,
   },
   {
-    id: "SyncingStemBodies",
-    label: "STEMS",
-    shortLabel: "STEMS",
-    description: "Downloading stem blocks",
-    order: 2,
-  },
-  {
     id: "SyncingFruitHeaders",
     label: "FRUITS",
     shortLabel: "FRUITS",
-    description: "Validating fruit headers",
-    order: 3,
+    description: "Downloading fruit headers",
+    order: 2,
   },
   {
     id: "DownloadingState",
     label: "STATE",
     shortLabel: "STATE",
     description: "Downloading state snapshot",
-    order: 4,
+    order: 3,
   },
   {
     id: "ExecutingFromCheckpoint",
     label: "EXECUTE",
     shortLabel: "EXECUTE",
     description: "Executing from checkpoint",
-    order: 5,
+    order: 4,
   },
 ];
 
 // Map phases to icons
 const PHASE_ICONS: Record<string, React.ElementType> = {
   SyncingHeaders: FileStack,
-  SyncingStemBodies: GitBranch,
   SyncingFruitHeaders: Cherry,
   SyncingLeaves: Leaf,
   DownloadingState: Database,
@@ -150,8 +128,7 @@ function formatSpeed(phase: SyncPhase, itemsPerSecond?: number): string {
   if (!itemsPerSecond) return "--";
   const units: Record<string, string> = {
     SyncingHeaders: "hdrs/s",
-    SyncingStemBodies: "stems/s",
-    SyncingFruitHeaders: "fruits/s",
+    SyncingFruitHeaders: "stems/s",
     SyncingLeaves: "leaves/s",
     DownloadingState: "chunks/s",
     ExecutingFromCheckpoint: "blks/s",
@@ -206,7 +183,6 @@ function getPhaseProgress(phase: SyncPhase, progress: SyncProgress): number {
           : 0;
       }
       return 0;
-    case "SyncingStemBodies":
     case "SyncingFruitHeaders":
       if (progress.stemsComplete !== undefined && progress.stemsPending !== undefined) {
         const total = progress.stemsComplete + progress.stemsPending;
@@ -242,8 +218,7 @@ function getPhaseLabel(phase: SyncPhase): string {
   const labels: Record<string, string> = {
     Idle: "Idle",
     SyncingHeaders: "Downloading Headers",
-    SyncingStemBodies: "Downloading Stems",
-    SyncingFruitHeaders: "Validating Fruits",
+    SyncingFruitHeaders: "Downloading Fruit Headers",
     SyncingLeaves: "Processing Leaves",
     DownloadingState: "Downloading State",
     ExecutingFromCheckpoint: "Executing Blocks",
@@ -257,8 +232,6 @@ function getPhaseDetails(phase: SyncPhase, progress: SyncProgress): string {
   switch (phase) {
     case "SyncingHeaders":
       return `${(progress.headersReceived ?? 0).toLocaleString()} / ${(progress.targetHeaders ?? 0).toLocaleString()} headers`;
-    case "SyncingStemBodies":
-      return `${(progress.stemsComplete ?? 0).toLocaleString()} / ${((progress.stemsComplete ?? 0) + (progress.stemsPending ?? 0)).toLocaleString()} stems`;
     case "SyncingFruitHeaders":
       return `${(progress.stemsComplete ?? 0).toLocaleString()} / ${((progress.stemsComplete ?? 0) + (progress.stemsPending ?? 0)).toLocaleString()} validated`;
     case "SyncingLeaves":

@@ -12,8 +12,6 @@ function getSyncDetail(progress: SyncProgress): string {
   switch (progress.phase) {
     case "SyncingHeaders":
       return `${(progress.headersReceived ?? 0).toLocaleString()} / ${(progress.targetHeaders ?? 0).toLocaleString()} headers`;
-    case "SyncingStemBodies":
-      return `${(progress.stemsComplete ?? 0).toLocaleString()} / ${((progress.stemsComplete ?? 0) + (progress.stemsPending ?? 0)).toLocaleString()} stems`;
     case "SyncingFruitHeaders":
       return `${(progress.stemsComplete ?? 0).toLocaleString()} / ${((progress.stemsComplete ?? 0) + (progress.stemsPending ?? 0)).toLocaleString()} validated`;
     case "SyncingLeaves":
