@@ -1319,7 +1319,7 @@ pub async fn get_wallet_status(state: State<'_, AppState>) -> Result<WalletStatu
 
 /// Keep the whole read (including SQLite locks and result construction) off
 /// Tauri's async workers. A dropped caller cannot release a running job's slot.
-async fn wallet_read<T: Send + 'static>(
+pub(crate) async fn wallet_read<T: Send + 'static>(
     state: &AppState,
     read: impl FnOnce(&Services) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -2170,6 +2170,57 @@ fn find_utxo_inclusion(
     })
 }
 
+/// The leaf a wallet row claims, without reading it: enough to sort, filter and
+/// count the row. A reorg can leave the claim stale, so displaying the row still
+/// takes the leaf itself. `leaf_time` supplies the time from the header index,
+/// as older versions saved when they scanned a row instead of its leaf's time.
+fn recorded_inclusion(
+    record: &TransactionRecord,
+    tip: u64,
+    leaf_time: impl Fn(u64) -> Option<u64>,
+) -> Option<UtxoInclusion> {
+    let height = record.height()?;
+    let confirmations = leaf_confirmations(tip, Some(height));
+    if confirmations == 0 {
+        return None;
+    }
+    Some(UtxoInclusion {
+        tx: Transaction::decode(&mut record.raw_tx.as_slice()).ok()?,
+        height,
+        timestamp: leaf_time(height)?,
+        confirmations,
+    })
+}
+
+/// One page, newest first. Rows in `recorded` still rest on the wallet's own
+/// claim, and `verify` reads the leaf to prove it. Doing that for the visible
+/// page alone keeps a refresh from reading a leaf per transaction ever made.
+/// A row that cannot be proven is dropped.
+fn history_page(
+    mut transactions: Vec<TransactionSummary>,
+    recorded: &HashMap<String, TransactionRecord>,
+    offset: usize,
+    limit: usize,
+    verify: impl Fn(&TransactionRecord) -> Option<TransactionSummary>,
+) -> TransactionHistoryResponse {
+    transactions.sort_by_key(|tx| Reverse(tx.timestamp));
+    let listed = transactions.len();
+    let page: Vec<_> = transactions.into_iter().skip(offset).take(limit).collect();
+    let page_len = page.len();
+    let transactions: Vec<_> = page
+        .into_iter()
+        .filter_map(|row| match recorded.get(&row.txid) {
+            Some(record) => verify(record),
+            None => Some(row),
+        })
+        .collect();
+    TransactionHistoryResponse {
+        total_count: listed - (page_len - transactions.len()),
+        has_more: offset + page_len < listed,
+        transactions,
+    }
+}
+
 fn record_utxo_inclusion(
     blockchain: &xtal::blockchain::Blockchain,
     record: &TransactionRecord,
@@ -2354,6 +2405,20 @@ fn read_transaction_history(
         outputs.into_values().flatten().for_each(collect_output);
     }
 
+    let prove = |record: &TransactionRecord| {
+        let live = collected_utxos.get(&record.txid).copied();
+        let inclusion = record_utxo_inclusion(blockchain, record, current_leaf_height, live);
+        let in_mempool = inclusion.is_none() && mempool.contains(&record.txid);
+        let summary = utxo_record_summary(record, inclusion.as_ref(), in_mempool, &wallet_pkhs);
+        (inclusion, summary)
+    };
+    let leaf_time = |height: u64| {
+        let hash = blockchain.leaf_hash_at(usize::try_from(height).ok()?)?;
+        let header = blockchain.get_header_by_hash(&hash).ok()??;
+        Some(header.timestamp)
+    };
+    let mut recorded = HashMap::new();
+
     if let (Some(db), Some(wallet_id)) = (wallet_db_ref.as_ref(), query_wallet_id.as_ref()) {
         let queries = WalletQueries::new(db.connection()).for_wallet(wallet_id);
 
@@ -2380,11 +2445,22 @@ fn read_transaction_history(
                     continue;
                 }
 
-                let live = collected_utxos.get(&record.txid);
-                let inclusion =
-                    record_utxo_inclusion(blockchain, &record, current_leaf_height, live.copied());
-                let in_mempool =
-                    inclusion.is_none() && mempool.get_transaction_by_hash(&record.txid).is_some();
+                // A confirmed row the mempool took back was disconnected.
+                let claimed = (!mempool.contains(&record.txid))
+                    .then(|| recorded_inclusion(&record, current_leaf_height, leaf_time))
+                    .flatten();
+                if claimed.is_some() {
+                    if let Some(summary) =
+                        utxo_record_summary(&record, claimed.as_ref(), false, &wallet_pkhs)
+                    {
+                        seen_txids.insert(record.txid);
+                        recorded.insert(summary.txid.clone(), record);
+                        transactions.push(summary);
+                    }
+                    continue;
+                }
+
+                let (inclusion, summary) = prove(&record);
                 if let Some(included) = &inclusion {
                     // A consumed input might belong to a competing spend. Only
                     // promote a pending row after finding this exact transaction.
@@ -2401,9 +2477,7 @@ fn read_transaction_history(
                         }
                     }
                 }
-                if let Some(summary) =
-                    utxo_record_summary(&record, inclusion.as_ref(), in_mempool, &wallet_pkhs)
-                {
+                if let Some(summary) = summary {
                     seen_txids.insert(record.txid);
                     transactions.push(summary);
                 }
@@ -2716,20 +2790,13 @@ fn read_transaction_history(
         transactions.retain(|tx| transaction_matches_history_filter(tx, filter).unwrap_or(false));
     }
 
-    // Sort by timestamp (newest first)
-    transactions.sort_by_key(|tx| Reverse(tx.timestamp));
-
-    // Apply pagination
-    let total_count = transactions.len();
-    let offset = offset.unwrap_or(0);
-    let paginated: Vec<_> = transactions.into_iter().skip(offset).take(limit).collect();
-    let has_more = offset + paginated.len() < total_count;
-
-    Ok(TransactionHistoryResponse {
-        transactions: paginated,
-        total_count,
-        has_more,
-    })
+    Ok(history_page(
+        transactions,
+        &recorded,
+        offset.unwrap_or(0),
+        limit,
+        |record| prove(record).1,
+    ))
 }
 
 /// Get detailed transaction information for the transaction viewer
@@ -4886,6 +4953,94 @@ mod tests {
             assert_eq!(history[0].timestamp, 200);
             assert_eq!(history[0].tx_type, kind.as_str());
         }
+    }
+
+    #[test]
+    fn a_recorded_confirmation_lists_like_its_leaf() {
+        use TransactionType::*;
+        let leaf = history_leaf(2, 200);
+        let leaf_time = |height| (height == 42).then_some(200);
+        let owners = HashSet::from([[1; 20]]);
+        for (index, kind, amount) in [
+            (0, Coinbase, 500),
+            (1, Receive, 102),
+            (2, Stake, 102),
+            (3, Unstake, 102),
+            (4, VmWithdrawal, 102),
+        ] {
+            let mut record = history_record(&leaf.transactions[index], kind, amount);
+            // Saved by a rescan long after the leaf's own time of 200.
+            record.confirmation = Some((9_000, 42));
+            let proven = find_utxo_inclusion(&record.txid, 45, [42], |_| Some(leaf.clone()));
+            let listed = |inclusion: Option<UtxoInclusion>| {
+                let row = utxo_record_summary(&record, inclusion.as_ref(), false, &owners).unwrap();
+                (row.txid, row.amount.get(), row.confirmations, row.timestamp)
+            };
+            let claimed = recorded_inclusion(&record, 45, leaf_time);
+            assert_eq!(listed(claimed), listed(proven));
+        }
+
+        // Without a usable claim the row has to be proven before it is listed.
+        let mut record = history_record(&leaf.transactions[1], Receive, 102);
+        let unusable = |record: &_, tip| recorded_inclusion(record, tip, leaf_time).is_none();
+        assert!(unusable(&record, 41), "above the tip");
+        assert!(
+            recorded_inclusion(&record, 45, |_| None).is_none(),
+            "no leaf"
+        );
+        record.confirmation = None;
+        assert!(unusable(&record, 45), "pending");
+        record.confirmation = Some((200, 42));
+        record.raw_tx.clear();
+        assert!(unusable(&record, 45), "no saved body");
+    }
+
+    #[test]
+    fn history_reads_leaves_only_for_the_visible_page() {
+        let row = |id: usize| TransactionSummary {
+            txid: format!("{id:064x}"),
+            amount: SignedShards(1),
+            fee: Shards::ZERO,
+            confirmations: 1,
+            timestamp: id as u64,
+            tx_type: "coinbase".to_string(),
+            execution_status: None,
+        };
+        let leaf = history_leaf(1, 100);
+        let recorded: HashMap<_, _> = (0..200)
+            .map(|id| {
+                let mut record =
+                    history_record(&leaf.transactions[0], TransactionType::Coinbase, 500);
+                record.created_at = id as i64;
+                (row(id).txid, record)
+            })
+            .collect();
+        // 200 is not wallet-recorded: it was already proven when collected.
+        let rows = || (0..=200).map(row).collect::<Vec<_>>();
+        let reads = std::cell::RefCell::new(Vec::new());
+        let verify = |record: &TransactionRecord| {
+            reads.borrow_mut().push(record.created_at);
+            // 195 was disconnected by a reorg the wallet has not seen.
+            (record.created_at != 195).then(|| TransactionSummary {
+                confirmations: 7,
+                ..row(record.created_at as usize)
+            })
+        };
+
+        let page = history_page(rows(), &recorded, 0, 50, verify);
+        assert_eq!(*reads.borrow(), (151..200).rev().collect::<Vec<i64>>());
+        assert_eq!(page.transactions.len(), 49);
+        assert_eq!(page.transactions[0].confirmations, 1);
+        assert!(page.transactions[1..]
+            .iter()
+            .all(|tx| tx.confirmations == 7));
+        assert!(!page.transactions.iter().any(|tx| tx.txid == row(195).txid));
+        assert_eq!((page.total_count, page.has_more), (200, true));
+
+        reads.borrow_mut().clear();
+        let last = history_page(rows(), &recorded, 200, 50, verify);
+        assert_eq!(*reads.borrow(), [0]);
+        assert_eq!((last.total_count, last.has_more), (201, false));
     }
 
     #[test]
