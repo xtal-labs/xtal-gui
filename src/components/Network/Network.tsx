@@ -23,7 +23,7 @@ import { SyncProgressPanel } from "./SyncProgressPanel";
 import { useNetworkStore, useBlockchainStore } from "@/stores";
 import { useTauriCommand } from "@/hooks";
 import { formatBytes, cn } from "@/lib/utils";
-import type { NetworkStatus, Peer } from "@/types";
+import type { NetworkStatus, Peer, PeerDirection, PeerState } from "@/types";
 
 export default function Network() {
   const {
@@ -42,7 +42,7 @@ export default function Network() {
 
   const { execute: getNetworkStatus } = useTauriCommand<NetworkStatus>("get_network_status");
   const { execute: getPeers } = useTauriCommand<
-    Array<{ peerId: string; addresses: string[]; direction: string; state: string }>
+    Array<{ peerId: string; addresses: string[]; direction: PeerDirection; state: PeerState }>
   >("get_peers");
 
   useEffect(() => {
@@ -73,8 +73,8 @@ export default function Network() {
           id: p.peerId,
           address,
           port,
-          direction: p.direction as Peer["direction"],
-          state: p.state as Peer["state"],
+          direction: p.direction,
+          state: p.state,
         };
       });
       setPeers(mapped);
@@ -245,12 +245,12 @@ export default function Network() {
                     <div
                       className={cn(
                         "icon-hex icon-hex-sm",
-                        peer.direction === "Inbound"
+                        peer.direction === "inbound"
                           ? "bg-success/20"
                           : "bg-info/20"
                       )}
                     >
-                      {peer.direction === "Inbound" ? (
+                      {peer.direction === "inbound" ? (
                         <ArrowDownToLine className="h-3.5 w-3.5 text-success" />
                       ) : (
                         <ArrowUpFromLine className="h-3.5 w-3.5 text-info" />
@@ -275,9 +275,10 @@ export default function Network() {
                   </div>
                   <div className="flex items-center gap-2">
                     <Badge
-                      variant={peer.state === "Connected" || peer.state === "Ready" ? "success" : "warning"}
+                      variant={peer.state === "connected" || peer.state === "ready" ? "success" : "warning"}
                       shape="chamfered"
                       diamond
+                      className="capitalize"
                     >
                       {peer.state}
                     </Badge>

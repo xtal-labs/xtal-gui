@@ -24,23 +24,20 @@ export interface Peer {
   userAgent?: string;
   services?: string[];
   latency?: number; // ms
-  connectedAt?: number;
+  connectedAt?: number; // Unix seconds
   lastSeen?: number;
   bytesReceived?: number;
   bytesSent?: number;
   bestHeight?: number;
 }
 
-export type PeerDirection = "Inbound" | "Outbound";
+export type PeerDirection = "inbound" | "outbound";
 
 export type PeerState =
-  | "Connecting"
-  | "Handshaking"
-  | "Connected"
-  | "Ready"  // Handshake complete, ready for protocol
-  | "Disconnecting"
-  | "Disconnected"
-  | "Banned";
+  | "connected"  // Handshake not started
+  | "handshaking"
+  | "ready"  // Handshake complete, ready for protocol
+  | "disconnected";
 
 export interface PeerHistoryPoint {
   timestamp: number;

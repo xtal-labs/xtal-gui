@@ -247,17 +247,17 @@ export function truncateAddress(address: string, chars = 6): string {
 }
 
 /**
- * Format hashrate from MH/s input (backend sends MH/s directly)
+ * Format hash rate from hashes per second
  */
-export function formatHashRateMH(mhPerSecond: number): string {
-  if (mhPerSecond === 0) return "0 H/s";
-  if (mhPerSecond >= 1000) {
-    return `${(mhPerSecond / 1000).toFixed(2)} GH/s`;
+export function formatHashRate(hps: number): string {
+  if (hps === 0) return "0 H/s";
+  if (hps >= 1_000_000_000) {
+    return `${(hps / 1_000_000_000).toFixed(2)} GH/s`;
   }
-  if (mhPerSecond >= 1) {
-    return `${mhPerSecond.toFixed(2)} MH/s`;
+  if (hps >= 1_000_000) {
+    return `${(hps / 1_000_000).toFixed(2)} MH/s`;
   }
-  return `${(mhPerSecond * 1000).toFixed(2)} KH/s`;
+  return `${(hps / 1000).toFixed(2)} KH/s`;
 }
 
 /**

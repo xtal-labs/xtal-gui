@@ -23,6 +23,7 @@ import { ThemeProvider, LoadingScreen, NodeStartupError, BootstrapScreen, Wallet
 import { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent, ToastContainer } from "@/components/ui";
 import { Button } from "@/components/ui/button";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { snakeToCamel } from "@/lib/caseConvert";
 import { deriveSyncStatus, type SyncStatus } from "@/lib/syncStatus";
 import { cn, formatXtalFull } from "@/lib/utils";
 
@@ -36,8 +37,10 @@ import type {
   BlockSummary,
   BootstrapPhase,
   ChainHealth,
+  FruitProductionStats,
   GuiEvent,
   MinedBlock,
+  MiningStats,
   StartupErrorInfo,
   StartupStage,
   StartupStatus,
@@ -468,7 +471,6 @@ function AppContent() {
   const handleWsStemProviderInfo = useBlockchainStore((state) => state.handleWsStemProviderInfo);
   const triggerBlockchainRefresh = useBlockchainStore((state) => state.triggerRefresh);
 
-  const setPeerCount = useNetworkStore((state) => state.setPeerCount);
   const setPeers = useNetworkStore((state) => state.setPeers);
   const peerCount = useNetworkStore((state) => state.peerCount);
 
@@ -536,7 +538,7 @@ function AppContent() {
     (progress: SyncProgress) => {
       const current = syncProgressRef.current;
       const isPhaseChange = progress.phase !== current.phase;
-      const isTerminal = progress.phase === "Synced" || progress.phase === "Failed";
+      const isTerminal = progress.phase === "synced" || progress.phase === "failed";
       const now = Date.now();
       const elapsed = now - lastSyncProgressCommitRef.current;
 
@@ -591,25 +593,24 @@ function AppContent() {
           handleWsStemProviderInfo(message.data);
           break;
         case "new_block": {
-          const raw = message.data;
-          const minedByLocal = message.mined_by_local_node === true;
+          const { block, mined_by_local_node: minedByLocal } = message.data;
 
-          const blockSummary: BlockSummary = raw.blockType === "Stem"
+          const blockSummary: BlockSummary = block.block_type === "Stem"
             ? {
                 blockType: "Stem",
-                hash: raw.hash,
-                height: raw.height,
-                leafHeight: raw.leafHeight,
-                timestamp: raw.timestamp,
-                fruitCount: raw.fruitCount ?? 0,
+                hash: block.hash,
+                height: block.height,
+                leafHeight: block.leaf_height,
+                timestamp: block.timestamp,
+                fruitCount: block.fruit_count ?? 0,
               }
             : {
                 blockType: "Leaf",
-                hash: raw.hash,
-                height: raw.height,
-                leafHeight: raw.leafHeight,
-                timestamp: raw.timestamp,
-                txCount: raw.txCount ?? 0,
+                hash: block.hash,
+                height: block.height,
+                leafHeight: block.leaf_height,
+                timestamp: block.timestamp,
+                txCount: block.transaction_count ?? 0,
               };
 
           // Handle locally mined blocks
@@ -627,7 +628,7 @@ function AppContent() {
             addToast({
               type: isLeaf ? "leaf" : "stem",
               title: isLeaf ? "Leaf Block Found!" : "Stem Block Found!",
-              message: `Height: ${raw.height} | Hash: ${raw.hash.slice(0, 12)}...`,
+              message: `Height: ${block.height} | Hash: ${block.hash.slice(0, 12)}...`,
               duration: isLeaf ? 8000 : 5000,
             });
           }
@@ -649,26 +650,28 @@ function AppContent() {
           break;
         }
         case "mining_stats": {
-          setMiningStats(message.data);
+          setMiningStats(snakeToCamel<MiningStats>(message.data));
           break;
         }
         case "sync_progress": {
           const progress = message.data;
           scheduleSyncProgress({
-            phase: progress.phase as SyncProgress["phase"],
+            phase: progress.phase,
             progressPercent: progress.progress_percent ?? 0,
             startedAt: progress.started_at,
             headersReceived: progress.headers_received,
-            targetHeaders: progress.target_headers,
+            totalHeaders: progress.total_headers,
             stemsPending: progress.stems_pending,
             stemsComplete: progress.stems_complete,
             leavesReceived: progress.leaves_received,
             totalLeaves: progress.total_leaves,
-            currentEpoch: progress.current_epoch,
+            syncEpoch: progress.sync_epoch,
             pivotHeight: progress.pivot_height,
             stateRoot: progress.state_root,
-            downloadedChunks: progress.downloaded_chunks,
+            chunksDownloaded: progress.chunks_downloaded,
             totalChunks: progress.total_chunks,
+            stemsProcessed: progress.stems_processed,
+            totalStems: progress.total_stems,
             blocksExecuted: progress.blocks_executed,
             targetHeight: progress.target_height,
             itemsPerSecond: progress.items_per_second,
@@ -679,10 +682,6 @@ function AppContent() {
             syncPeer: progress.sync_peer,
             peerCount: progress.peer_count,
           });
-          break;
-        }
-        case "peer_update": {
-          setPeerCount(message.data.peer_count, 0, 0);
           break;
         }
         case "peers_update": {
@@ -708,35 +707,41 @@ function AppContent() {
               id: p.peer_id,
               address,
               port,
-              direction: p.direction as "Inbound" | "Outbound",
-              state: p.state as "Connected" | "Handshaking" | "Ready",
+              direction: p.direction,
+              state: p.state,
               version: p.protocol_version?.toString(),
-              userAgent: p.user_agent,
-              latency: p.latency,
+              userAgent: p.user_agent ?? undefined,
+              latency: p.latency_ms,
               connectedAt: p.connected_at,
               lastSeen: p.last_seen,
               bytesReceived: p.bytes_received,
               bytesSent: p.bytes_sent,
-              bestHeight: p.best_height,
+              bestHeight: p.leaf_height,
             };
           });
           setPeers(peers);
           break;
         }
         case "fruit_produced": {
-          const fruitData = message.data;
+          const { fruit } = message.data;
+          const txCount = fruit.transaction_count;
+          const txs = txCount === null ? "" : ` | ${txCount} tx${txCount !== 1 ? "s" : ""}`;
 
           addToast({
             type: "fruit",
-            fruitType: fruitData.fruitType,
-            title: `${fruitData.fruitType} Produced!`,
-            message: `Hash: ${fruitData.fruitHash.slice(0, 12)}... | ${fruitData.transactionCount} tx${fruitData.transactionCount !== 1 ? "s" : ""}`,
+            fruitType: fruit.fruit_type,
+            title: `${fruit.fruit_type} Produced!`,
+            message: `Hash: ${fruit.hash.slice(0, 12)}...${txs}`,
             duration: 6000,
           });
 
           addProducedFruit({
-            ...fruitData,
+            hash: fruit.hash,
+            fruitType: fruit.fruit_type,
+            transactionCount: txCount,
+            timestamp: fruit.timestamp,
             producedAt: Date.now(),
+            anchorStemHash: fruit.anchor_stem_hash,
           });
 
           // Trigger validator refresh to update production counts, balance, earnings
@@ -748,27 +753,24 @@ function AppContent() {
         case "validator_network_stats": {
           const data = message.data;
           setValidatorNetworkStats({
-            currentEpoch: data.currentEpoch,
-            totalStaked: data.totalStaked,
-            validatorCount: data.validatorCount,
+            currentEpoch: data.current_epoch,
+            totalStaked: data.total_effective_stake,
+            validatorCount: data.validator_count,
           });
-          if (data.productionStats) {
-            setValidatorProductionStats(data.productionStats);
-            addValidatorProductionStatsSnapshot(data.currentEpoch, data.productionStats);
-          }
+          const fruits = snakeToCamel<FruitProductionStats[]>(data.fruits);
+          setValidatorProductionStats(fruits);
+          addValidatorProductionStatsSnapshot(data.current_epoch, fruits);
           break;
         }
         case "connection":
           console.log("[WebSocket] Connection established");
-          break;
-        case "test":
           break;
         default:
           console.debug("[WebSocket] Unhandled message type:", msg.type);
           break;
       }
     },
-    [handleWsBlockchainInfo, handleWsStemProviderInfo, setMiningStats, scheduleSyncProgress, setPeerCount, setPeers, addMinedBlock, addToast, walletIsLoaded, requestWalletRefresh, validatorIsLoaded, requestValidatorRefresh, setValidatorNetworkStats, setValidatorProductionStats, addValidatorProductionStatsSnapshot, requestBlockchainRefresh]
+    [handleWsBlockchainInfo, handleWsStemProviderInfo, setMiningStats, scheduleSyncProgress, setPeers, addMinedBlock, addToast, walletIsLoaded, requestWalletRefresh, validatorIsLoaded, requestValidatorRefresh, setValidatorNetworkStats, setValidatorProductionStats, addValidatorProductionStatsSnapshot, requestBlockchainRefresh]
   );
 
   // Set up WebSocket connection
@@ -982,7 +984,7 @@ function AppContent() {
     }).catch((err) => console.error("Failed to sync wallet menu:", err));
   }, [apiPort, isInitializing, walletIsLoaded, availableWallets]);
 
-  // Poll the chain-health verdict once the node is up. The Idle sync phase
+  // Poll the chain-health verdict once the node is up. The `idle` sync phase
   // lasts until the startup sync with a first peer finishes, or for good when
   // every peer is behind this node, and this verdict is what lets the badge
   // read synced in that state.

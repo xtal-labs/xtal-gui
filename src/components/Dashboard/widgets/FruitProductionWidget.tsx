@@ -1,6 +1,7 @@
 import { Cherry } from "lucide-react";
 
 import { WidgetIcon, WidgetShell } from "@/components/Dashboard/WidgetShell";
+import { getFruitColor } from "@/lib/fruitColors";
 import { useValidatorStore } from "@/stores";
 import type { WidgetProps } from "./registry";
 
@@ -38,10 +39,10 @@ export default function FruitProductionWidget({ size, shellProps }: WidgetProps)
                 className="flex items-center justify-between gap-2 text-sm"
               >
                 <span className="font-heading tracking-wide">
-                  {stat.emoji} {stat.fruitType}
+                  {getFruitColor(stat.fruitType).emoji} {stat.fruitType}
                 </span>
                 <span className="font-mono text-xs text-foreground-muted tabular-nums">
-                  ~{stat.expectedTimeLabel} &bull; {stat.expectedFruitsPerHour}/h
+                  ~{stat.networkEstimate.expectedIntervalLabel} &bull; {stat.networkEstimate.fruitsPerHourLabel}
                 </span>
               </div>
             ))}

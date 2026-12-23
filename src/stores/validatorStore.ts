@@ -249,9 +249,9 @@ export const useValidatorStore = create<ValidatorState>((set) => ({
         const point: FruitDifficultyHistoryPoint = {
           epoch: currentEpoch,
           timestamp,
-          difficultyBits: stat.currentDifficultyBits,
-          referenceDifficultyBits: stat.referenceDifficultyBits,
-          expectedTimeSecs: stat.expectedTimeSecs,
+          difficultyBits: Number(stat.baseDifficultyBits),
+          referenceDifficultyBits: Number(stat.referenceDifficultyBits),
+          expectedIntervalSeconds: stat.networkEstimate.expectedIntervalSeconds,
           networkStakeUnits: stat.networkStakeUnits,
         };
         const existing = fruitDifficultyHistory[stat.fruitType] ?? [];

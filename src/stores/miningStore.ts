@@ -40,13 +40,12 @@ interface MiningState {
 }
 
 const initialStats: MiningStats = {
-  isRunning: false,
-  hashRate: 0,
-  hashRateMH: 0,
-  stemsFound: 0,
-  leavesFound: 0,
+  isMining: false,
+  hashRateHps: 0,
+  stemsMined: 0,
+  leavesMined: 0,
   staleBlocks: 0,
-  uptime: 0,
+  miningUptimeSeconds: 0,
 };
 
 const initialState = {
@@ -72,21 +71,20 @@ function ignoreSnapshot(state: MiningState, running: boolean): boolean {
 
 // Session counters reset on start. Keep the final counts and chart on stop.
 function sessionStats(stats: MiningStats, running: boolean): MiningStats {
-  if (running === stats.isRunning) return stats;
+  if (running === stats.isMining) return stats;
   return running
-    ? { ...initialStats, isRunning: true }
-    : { ...stats, isRunning: false, hashRate: 0, hashRateMH: 0 };
+    ? { ...initialStats, isMining: true }
+    : { ...stats, isMining: false, hashRateHps: 0 };
 }
 
 function miningStatsEqual(a: MiningStats, b: MiningStats): boolean {
   return (
-    a.isRunning === b.isRunning &&
-    a.hashRate === b.hashRate &&
-    a.hashRateMH === b.hashRateMH &&
-    a.stemsFound === b.stemsFound &&
-    a.leavesFound === b.leavesFound &&
+    a.isMining === b.isMining &&
+    a.hashRateHps === b.hashRateHps &&
+    a.stemsMined === b.stemsMined &&
+    a.leavesMined === b.leavesMined &&
     a.staleBlocks === b.staleBlocks &&
-    a.uptime === b.uptime &&
+    a.miningUptimeSeconds === b.miningUptimeSeconds &&
     a.lastBlockTime === b.lastBlockTime &&
     a.averageBlockTime === b.averageBlockTime
   );
@@ -133,13 +131,13 @@ export const useMiningStore = create<MiningState>((set, get) => ({
 
   setStats: (incoming) =>
     set((state) => {
-      const isActive = incoming.isRunning;
+      const isActive = incoming.isMining;
       if (ignoreSnapshot(state, isActive)) return state;
 
       // The backend's uptime keeps ticking even when stopped. Don't wake
       // the idle panel or display a stale rate from the previous session.
       const stats = isActive ? incoming : {
-        ...incoming, hashRate: 0, hashRateMH: 0, uptime: state.stats.uptime,
+        ...incoming, hashRateHps: 0, miningUptimeSeconds: state.stats.miningUptimeSeconds,
       };
       if (miningStatsEqual(state.stats, stats)) {
         return state.awaitingLiveUntil ? { awaitingLiveUntil: 0 } : state;
@@ -147,9 +145,9 @@ export const useMiningStore = create<MiningState>((set, get) => ({
 
       const update = { stats, isActive, awaitingLiveUntil: 0 };
       if (!isActive) return { ...update, miningWalletName: null };
-      if (stats.hashRate <= 0) return update;
+      if (stats.hashRateHps <= 0) return update;
 
-      const point = { timestamp: Date.now(), hashRate: stats.hashRate };
+      const point = { timestamp: Date.now(), hashRate: stats.hashRateHps };
       return {
         ...update,
         hashRateHistory: [...state.hashRateHistory, point].slice(-MAX_HISTORY_POINTS),

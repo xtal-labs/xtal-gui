@@ -13,7 +13,11 @@ import { cn, formatXtalExact, formatDuration, formatNumber, type ShardAmount } f
 import { FRUIT_COLORS } from "@/lib/fruitColors";
 import { difficultyDelta } from "@/lib/difficulty";
 import { tauriCommand } from "@/hooks";
-import type { FruitDifficultyEpochPoint, FruitDifficultyHistoryPoint } from "@/types";
+import type {
+  FruitDifficultyEpochPoint,
+  FruitDifficultyHistoryPoint,
+  ProductionEstimate,
+} from "@/types";
 
 const RECENT_DIFFICULTY_EPOCHS = 24;
 
@@ -60,12 +64,10 @@ interface FruitCardProps {
   onToggle: (active: boolean) => void;
   isLoading?: boolean;
   // Production stats integration
-  expectedTimeSecs?: number;
-  personalExpectedTimeSecs?: number;
-  expectedTimeLabel?: string;
-  personalExpectedTimeLabel?: string;
+  networkEstimate?: ProductionEstimate;
+  personalEstimate?: ProductionEstimate | null;
   // Info tooltip data
-  targetIntervalSecs?: number;
+  targetIntervalSeconds?: number;
   difficultyHistory?: FruitDifficultyHistoryPoint[];
   maxSizeBytes?: number;
   maxFuel?: number;
@@ -81,11 +83,9 @@ function FruitCard({
   fruitsProduced,
   onToggle,
   isLoading,
-  expectedTimeSecs,
-  personalExpectedTimeSecs,
-  expectedTimeLabel,
-  personalExpectedTimeLabel,
-  targetIntervalSecs,
+  networkEstimate,
+  personalEstimate,
+  targetIntervalSeconds,
   difficultyHistory = [],
   maxSizeBytes,
   maxFuel,
@@ -132,12 +132,8 @@ function FruitCard({
     }
   }, []);
 
-  // Use personal time when available, fall back to network time
-  const displayTimeSecs = personalExpectedTimeSecs ?? expectedTimeSecs;
-  const displayTimeLabel =
-    personalExpectedTimeLabel ??
-    expectedTimeLabel ??
-    (displayTimeSecs !== undefined ? formatDuration(displayTimeSecs) : undefined);
+  // Use personal estimate when available, fall back to the network's
+  const estimate = personalEstimate ?? networkEstimate;
   const difficultyChartId = `${fruitType.replace(/[^a-z0-9]/gi, "") || "fruit"}DifficultyGradient`;
   const difficultyChartData = useMemo(() => {
     const byEpoch = new Map<number, FruitDifficultyEpochPoint>();
@@ -282,22 +278,22 @@ function FruitCard({
         )}
 
         {/* Production Stats Section */}
-        {isEligible && displayTimeLabel !== undefined && (
+        {isEligible && estimate && (
           <div className="pt-2 mt-2 border-t border-border/30">
             <div className="flex items-center justify-between">
               {/* Expected Time */}
               <div
                 className="flex items-center gap-1.5"
-                title={personalExpectedTimeSecs !== undefined
+                title={personalEstimate
                   ? "Your expected time between fruits of this type, at the measured stem cadence, based on your stake and the current fruit difficulty."
                   : "Network expected time at the measured stem cadence (load validator for personal estimate)"
                 }
               >
                 <Timer className="h-3.5 w-3.5 text-foreground-muted" />
                 <span className="font-mono text-xs tabular-nums text-foreground">
-                  ~{displayTimeLabel}
+                  ~{estimate.expectedIntervalLabel}
                 </span>
-                {personalExpectedTimeSecs === undefined && (
+                {!personalEstimate && (
                   <span className="text-[10px] text-foreground-muted">(net)</span>
                 )}
               </div>
@@ -361,13 +357,13 @@ function FruitCard({
               </div>
               <span className="font-mono text-xs text-white/80">{formatXtalExact(minStake)} XTAL</span>
             </div>
-            {targetIntervalSecs !== undefined && (
+            {targetIntervalSeconds !== undefined && (
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-1.5">
                   <span className={cn("inline-block h-1 w-1 rounded-full", colors.icon.replace("text-", "bg-"))} />
                   <span className="text-[11px] text-white/50 uppercase tracking-wider">Target</span>
                 </div>
-                <span className="font-mono text-xs text-white/80">1 / {formatDuration(targetIntervalSecs)}</span>
+                <span className="font-mono text-xs text-white/80">1 / {formatDuration(targetIntervalSeconds)}</span>
               </div>
             )}
             {latestDifficulty && (

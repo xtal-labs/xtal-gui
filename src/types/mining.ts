@@ -13,13 +13,12 @@ export interface MiningStatus {
 }
 
 export interface MiningStats {
-  isRunning: boolean; // Backend mining state (synced from MiningService)
-  hashRate: number; // Hashes per second
-  hashRateMH: number; // MH/s for display
-  stemsFound: number;
-  leavesFound: number;
+  isMining: boolean; // Backend mining state (synced from MiningService)
+  hashRateHps: number; // Hashes per second
+  stemsMined: number;
+  leavesMined: number;
   staleBlocks: number;
-  uptime: number; // seconds
+  miningUptimeSeconds: number; // Length of the mining session
 lastBlockTime?: number;
   averageBlockTime?: number;
 }

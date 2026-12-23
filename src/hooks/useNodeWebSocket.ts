@@ -14,7 +14,6 @@ export interface WebSocketMessage {
   type: string;
   data: unknown;
   timestamp?: number;
-  status?: string;
 }
 
 export type ConnectionState = "connecting" | "connected" | "disconnected";

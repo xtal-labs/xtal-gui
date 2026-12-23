@@ -62,20 +62,22 @@ export interface BestLeafInfo {
 }
 
 /**
- * Sync phases matching backend SyncState enum
+ * Sync phases, as the node names them in `sync_progress`
  */
 export type SyncPhase =
-  | "Idle"
-  | "SyncingHeaders"
-  | "SyncingFruitHeaders"
-  | "SyncingLeaves"
-  | "DownloadingState"
-  | "ExecutingFromCheckpoint"
-  | "Synced"
-  | "Failed";
+  | "idle"
+  | "syncing_headers"
+  | "syncing_fruit_headers"
+  | "syncing_fruits"
+  | "syncing_leaves"
+  | "downloading_state"
+  | "reconciling_utxos"
+  | "executing_to_tip"
+  | "synced"
+  | "failed";
 
 /**
- * Rich sync progress data matching backend SyncState fields
+ * Rich sync progress data from the node's `sync_progress` frames
  */
 export interface SyncProgress {
   phase: SyncPhase;
@@ -84,24 +86,28 @@ export interface SyncProgress {
 
   // Headers phase
   headersReceived?: number;
-  targetHeaders?: number;
+  totalHeaders?: number;
 
-  // Stem bodies phase
+  // Fruit header and fruit phases
   stemsPending?: number;
   stemsComplete?: number;
 
   // Leaves phase
   leavesReceived?: number;
   totalLeaves?: number;
-  currentEpoch?: number;
+  syncEpoch?: number;
 
   // State sync phase
   pivotHeight?: number;
   stateRoot?: string;
-  downloadedChunks?: number;
+  chunksDownloaded?: number;
   totalChunks?: number;
 
-  // Execution from checkpoint phase
+  // UTXO reconciliation phase
+  stemsProcessed?: number;
+  totalStems?: number;
+
+  // Execution phase
   blocksExecuted?: number;
   targetHeight?: number;
 

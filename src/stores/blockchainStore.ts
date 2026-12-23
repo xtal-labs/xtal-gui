@@ -45,7 +45,7 @@ const initialState = {
   isSynced: false,
   keepingUp: false,
   syncProgress: {
-    phase: "Idle" as SyncPhase,
+    phase: "idle" as SyncPhase,
     progressPercent: 0,
   },
   refreshTrigger: 0,
@@ -56,16 +56,18 @@ const syncProgressKeys: Array<keyof SyncProgress> = [
   "progressPercent",
   "startedAt",
   "headersReceived",
-  "targetHeaders",
+  "totalHeaders",
   "stemsPending",
   "stemsComplete",
   "leavesReceived",
   "totalLeaves",
-  "currentEpoch",
+  "syncEpoch",
   "pivotHeight",
   "stateRoot",
-  "downloadedChunks",
+  "chunksDownloaded",
   "totalChunks",
+  "stemsProcessed",
+  "totalStems",
   "blocksExecuted",
   "targetHeight",
   "itemsPerSecond",
@@ -94,7 +96,7 @@ export const useBlockchainStore = create<BlockchainState>((set) => ({
   handleWsBlockchainInfo: (data) =>
     set((state) => {
       const stemsSinceLastLeaf =
-        data.stem_work_info?.stems_since_last_leaf ?? state.stemsSinceLastLeaf;
+        data.stem_work_info?.stem_count_since_last_leaf ?? state.stemsSinceLastLeaf;
       const bestBlockHash = data.latest_leaf?.hash ?? state.bestBlockHash;
       const keepingUp = data.keeping_up ?? state.keepingUp;
 

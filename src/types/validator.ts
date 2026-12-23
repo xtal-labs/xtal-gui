@@ -121,31 +121,31 @@ export interface ValidatorBalanceInfo {
   sponsoredStake: SponsoredStakeEntry[];
 }
 
+/** Expected fruit production at the measured stem cadence */
+export interface ProductionEstimate {
+  expectedIntervalSeconds: number | null; // Null when no fruit is expected
+  expectedIntervalLabel: string;
+  fruitsPerHourLabel: string;
+  expectedStemsLabel: string;
+  winProbabilityLabel: string;
+}
+
 /** Fruit production statistics with dynamic difficulty */
 export interface FruitProductionStats {
   fruitType: string;
-  emoji: string;
   minStake: string; // In shards
-  targetIntervalSecs: number;
+  targetIntervalSeconds: number;
 
-  // Dynamic difficulty (current epoch)
-  currentDifficultyBits: number;
-  expectedTimeSecs: number;
-  expectedTimeLabel: string;
-  expectedFruitsPerHour: string;
-  expectedStemsLabel: string;
-  winProbabilityLabel: string;
+  // Difficulty bits, as text like "0x2000a853"
+  baseDifficultyBits: string;      // Current epoch
+  referenceDifficultyBits: string; // For comparison
+
   networkStakeUnits: number;
+  networkEstimate: ProductionEstimate;
 
-  // Reference difficulty (for comparison)
-  referenceDifficultyBits: number;
-
-  // Personalized stats (when validator address is provided)
-  personalExpectedTimeSecs?: number;
-  personalExpectedTimeLabel?: string;
-  personalExpectedFruitsPerHour?: string;
-  personalExpectedStemsLabel?: string;
-  personalWinProbabilityLabel?: string;
+  // Personalized stats (when validator address is provided).
+  // There is no estimate below the minimum stake.
+  validator: { estimate: ProductionEstimate | null } | null;
 }
 
 /** Chain-derived difficulty for one historical epoch */
@@ -160,16 +160,16 @@ export interface FruitDifficultyHistoryPoint {
   timestamp: number;
   difficultyBits: number;
   referenceDifficultyBits: number;
-  expectedTimeSecs: number;
+  expectedIntervalSeconds: number | null;
   networkStakeUnits: number;
 }
 
 /** A fruit produced by the local validator during this session */
 export interface ProducedFruit {
-  fruitHash: string;
+  hash: string;
   fruitType: string;
-  transactionCount: number;
-  timestamp: number;   // Stem timestamp (inherited from the stem this fruit is affixed to)
-  producedAt: number;  // Local timestamp when production notification was received
-  stemHash: string;    // Stem block this fruit is affixed to
+  transactionCount: number | null; // Null when the node cannot tell
+  timestamp: number;       // Stem timestamp (inherited from the stem this fruit is affixed to)
+  producedAt: number;      // Local timestamp when production notification was received
+  anchorStemHash: string;  // Stem block this fruit is affixed to
 }

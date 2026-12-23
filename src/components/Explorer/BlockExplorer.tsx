@@ -248,7 +248,7 @@ export default function BlockExplorer() {
     ? "synced"
     : stemHeight === 0
     ? "offline"
-    : syncProgress.phase === "Idle"
+    : syncProgress.phase === "idle"
     ? "idle"
     : "syncing";
 

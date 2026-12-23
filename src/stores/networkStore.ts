@@ -29,7 +29,6 @@ interface NetworkState {
   setPeers: (peers: Peer[]) => void;
   updatePeer: (id: string, updates: Partial<Peer>) => void;
   removePeer: (id: string) => void;
-  setPeerCount: (count: number, inbound?: number, outbound?: number) => void;
   addHistoryPoint: (point: PeerHistoryPoint) => void;
   setBandwidth: (stats: BandwidthStats) => void;
   reset: () => void;
@@ -103,8 +102,8 @@ export const useNetworkStore = create<NetworkState>((set) => ({
       return {
         peers,
         peerCount: peers.length,
-        inboundCount: peers.filter((p) => p.direction === "Inbound").length,
-        outboundCount: peers.filter((p) => p.direction === "Outbound").length,
+        inboundCount: peers.filter((p) => p.direction === "inbound").length,
+        outboundCount: peers.filter((p) => p.direction === "outbound").length,
         isConnected: peers.length > 0,
       };
     }),
@@ -122,51 +121,10 @@ export const useNetworkStore = create<NetworkState>((set) => ({
       return {
         peers: newPeers,
         peerCount: newPeers.length,
-        inboundCount: newPeers.filter((p) => p.direction === "Inbound").length,
-        outboundCount: newPeers.filter((p) => p.direction === "Outbound")
+        inboundCount: newPeers.filter((p) => p.direction === "inbound").length,
+        outboundCount: newPeers.filter((p) => p.direction === "outbound")
           .length,
         isConnected: newPeers.length > 0,
-      };
-    }),
-
-  setPeerCount: (count, inbound, outbound) =>
-    set((state) => {
-      const inboundCount = inbound ?? state.inboundCount;
-      const outboundCount = outbound ?? state.outboundCount;
-      const lastPoint = state.peerHistory[state.peerHistory.length - 1];
-      const now = Date.now();
-      const countsUnchanged =
-        state.peerCount === count &&
-        state.inboundCount === inboundCount &&
-        state.outboundCount === outboundCount &&
-        state.isConnected === (count > 0);
-      const shouldAppendHistory =
-        !lastPoint ||
-        now - lastPoint.timestamp >= 1_000 ||
-        lastPoint.totalPeers !== count ||
-        lastPoint.inbound !== inboundCount ||
-        lastPoint.outbound !== outboundCount;
-
-      if (countsUnchanged && !shouldAppendHistory) {
-        return state;
-      }
-
-      return {
-        peerCount: count,
-        inboundCount,
-        outboundCount,
-        isConnected: count > 0,
-        peerHistory: shouldAppendHistory
-          ? [
-              ...state.peerHistory,
-              {
-                timestamp: now,
-                totalPeers: count,
-                inbound: inboundCount,
-                outbound: outboundCount,
-              },
-            ].slice(-60)
-          : state.peerHistory,
       };
     }),
 

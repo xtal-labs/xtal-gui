@@ -1,9 +1,11 @@
 import React from "react";
 import {
   FileStack,
+  FileCheck,
   Cherry,
   Leaf,
   Database,
+  Coins,
   Play,
   Check,
   AlertCircle,
@@ -15,6 +17,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import { SYNC_PHASE_LABEL, syncPhaseDetail } from "@/lib/syncStatus";
 import { cn } from "@/lib/utils";
 import { useBlockchainStore } from "@/stores";
 import type { SyncProgress, SyncPhase, SyncPhaseInfo } from "@/types";
@@ -25,31 +28,43 @@ interface SyncProgressPanelProps {
 
 // Phase-specific colors: Headers=gray, Fruits=green, Leaves=blue
 const PHASE_COLORS: Record<string, { bg: string; text: string; completedBg: string; completedText: string }> = {
-  SyncingHeaders: {
+  syncing_headers: {
     bg: "bg-foreground-muted/20",
     text: "text-foreground-muted",
     completedBg: "bg-foreground-muted/30",
     completedText: "text-foreground-secondary",
   },
-  SyncingFruitHeaders: {
+  syncing_fruit_headers: {
     bg: "bg-success/20",
     text: "text-success",
     completedBg: "bg-success/30",
     completedText: "text-success",
   },
-  SyncingLeaves: {
+  syncing_fruits: {
+    bg: "bg-success/20",
+    text: "text-success",
+    completedBg: "bg-success/30",
+    completedText: "text-success",
+  },
+  syncing_leaves: {
     bg: "bg-info/20",
     text: "text-info",
     completedBg: "bg-info/30",
     completedText: "text-info",
   },
-  DownloadingState: {
+  downloading_state: {
     bg: "bg-purple-500/20",
     text: "text-purple-500",
     completedBg: "bg-purple-500/30",
     completedText: "text-purple-500",
   },
-  ExecutingFromCheckpoint: {
+  reconciling_utxos: {
+    bg: "bg-warning/20",
+    text: "text-warning",
+    completedBg: "bg-warning/30",
+    completedText: "text-warning",
+  },
+  executing_to_tip: {
     bg: "bg-primary/20",
     text: "text-primary",
     completedBg: "bg-primary/30",
@@ -60,78 +75,96 @@ const PHASE_COLORS: Record<string, { bg: string; text: string; completedBg: stri
 // Phase configuration for full sync path
 const FULL_SYNC_PHASES: SyncPhaseInfo[] = [
   {
-    id: "SyncingHeaders",
+    id: "syncing_headers",
     label: "HEADERS",
     shortLabel: "HEADERS",
     description: "Downloading block headers",
     order: 1,
   },
   {
-    id: "SyncingFruitHeaders",
-    label: "FRUITS",
-    shortLabel: "FRUITS",
+    id: "syncing_fruit_headers",
+    label: "FRUIT HEADERS",
+    shortLabel: "FRUIT HDRS",
     description: "Downloading fruit headers",
     order: 2,
   },
   {
-    id: "SyncingLeaves",
+    id: "syncing_fruits",
+    label: "FRUITS",
+    shortLabel: "FRUITS",
+    description: "Downloading fruit bodies",
+    order: 3,
+  },
+  {
+    id: "syncing_leaves",
     label: "LEAVES",
     shortLabel: "LEAVES",
     description: "Processing leaf blocks",
-    order: 3,
+    order: 4,
   },
 ];
 
 // Phase configuration for state sync path
 const STATE_SYNC_PHASES: SyncPhaseInfo[] = [
   {
-    id: "SyncingHeaders",
+    id: "syncing_headers",
     label: "HEADERS",
     shortLabel: "HEADERS",
     description: "Downloading block headers",
     order: 1,
   },
   {
-    id: "SyncingFruitHeaders",
-    label: "FRUITS",
-    shortLabel: "FRUITS",
+    id: "syncing_fruit_headers",
+    label: "FRUIT HEADERS",
+    shortLabel: "FRUIT HDRS",
     description: "Downloading fruit headers",
     order: 2,
   },
   {
-    id: "DownloadingState",
+    id: "downloading_state",
     label: "STATE",
     shortLabel: "STATE",
     description: "Downloading state snapshot",
     order: 3,
   },
   {
-    id: "ExecutingFromCheckpoint",
+    id: "reconciling_utxos",
+    label: "UTXOS",
+    shortLabel: "UTXOS",
+    description: "Reconciling UTXOs up to the checkpoint",
+    order: 4,
+  },
+  {
+    id: "executing_to_tip",
     label: "EXECUTE",
     shortLabel: "EXECUTE",
-    description: "Executing from checkpoint",
-    order: 4,
+    description: "Executing blocks up to the tip",
+    order: 5,
   },
 ];
 
 // Map phases to icons
 const PHASE_ICONS: Record<string, React.ElementType> = {
-  SyncingHeaders: FileStack,
-  SyncingFruitHeaders: Cherry,
-  SyncingLeaves: Leaf,
-  DownloadingState: Database,
-  ExecutingFromCheckpoint: Play,
+  syncing_headers: FileStack,
+  syncing_fruit_headers: FileCheck,
+  syncing_fruits: Cherry,
+  syncing_leaves: Leaf,
+  downloading_state: Database,
+  reconciling_utxos: Coins,
+  executing_to_tip: Play,
 };
 
 // Helper functions
 function formatSpeed(phase: SyncPhase, itemsPerSecond?: number): string {
   if (!itemsPerSecond) return "--";
   const units: Record<string, string> = {
-    SyncingHeaders: "hdrs/s",
-    SyncingFruitHeaders: "stems/s",
-    SyncingLeaves: "leaves/s",
-    DownloadingState: "chunks/s",
-    ExecutingFromCheckpoint: "blks/s",
+    syncing_headers: "hdrs/s",
+    syncing_fruit_headers: "stems/s",
+    syncing_fruits: "stems/s",
+    syncing_leaves: "leaves/s",
+    downloading_state: "chunks/s",
+    reconciling_utxos: "stems/s",
+    executing_to_tip: "blks/s",
   };
   return `${itemsPerSecond.toFixed(1)} ${units[phase] || "items/s"}`;
 }
@@ -162,9 +195,9 @@ function getPhaseStatus(
   targetPhase: SyncPhase,
   phases: SyncPhaseInfo[]
 ): "completed" | "active" | "pending" | "failed" {
-  if (currentPhase === "Failed") return "failed";
-  if (currentPhase === "Synced") return "completed";
-  if (currentPhase === "Idle") return "pending";
+  if (currentPhase === "failed") return "failed";
+  if (currentPhase === "synced") return "completed";
+  if (currentPhase === "idle") return "pending";
 
   const currentOrder = phases.find((p) => p.id === currentPhase)?.order ?? 0;
   const targetOrder = phases.find((p) => p.id === targetPhase)?.order ?? 0;
@@ -176,34 +209,42 @@ function getPhaseStatus(
 
 function getPhaseProgress(phase: SyncPhase, progress: SyncProgress): number {
   switch (phase) {
-    case "SyncingHeaders":
-      if (progress.targetHeaders !== undefined && progress.headersReceived !== undefined) {
-        return progress.targetHeaders > 0
-          ? (progress.headersReceived / progress.targetHeaders) * 100
+    case "syncing_headers":
+      if (progress.totalHeaders !== undefined && progress.headersReceived !== undefined) {
+        return progress.totalHeaders > 0
+          ? (progress.headersReceived / progress.totalHeaders) * 100
           : 0;
       }
       return 0;
-    case "SyncingFruitHeaders":
+    case "syncing_fruit_headers":
+    case "syncing_fruits":
       if (progress.stemsComplete !== undefined && progress.stemsPending !== undefined) {
         const total = progress.stemsComplete + progress.stemsPending;
         return total > 0 ? (progress.stemsComplete / total) * 100 : 0;
       }
       return 0;
-    case "SyncingLeaves":
+    case "syncing_leaves":
       if (progress.totalLeaves !== undefined && progress.leavesReceived !== undefined) {
         return progress.totalLeaves > 0
           ? (progress.leavesReceived / progress.totalLeaves) * 100
           : 0;
       }
       return 0;
-    case "DownloadingState":
-      if (progress.totalChunks !== undefined && progress.downloadedChunks !== undefined) {
+    case "downloading_state":
+      if (progress.totalChunks !== undefined && progress.chunksDownloaded !== undefined) {
         return progress.totalChunks > 0
-          ? (progress.downloadedChunks / progress.totalChunks) * 100
+          ? (progress.chunksDownloaded / progress.totalChunks) * 100
           : 0;
       }
       return 0;
-    case "ExecutingFromCheckpoint":
+    case "reconciling_utxos":
+      if (progress.totalStems !== undefined && progress.stemsProcessed !== undefined) {
+        return progress.totalStems > 0
+          ? (progress.stemsProcessed / progress.totalStems) * 100
+          : 0;
+      }
+      return 0;
+    case "executing_to_tip":
       if (progress.targetHeight !== undefined && progress.blocksExecuted !== undefined && progress.pivotHeight !== undefined) {
         const total = progress.targetHeight - progress.pivotHeight;
         return total > 0 ? (progress.blocksExecuted / total) * 100 : 0;
@@ -211,37 +252,6 @@ function getPhaseProgress(phase: SyncPhase, progress: SyncProgress): number {
       return 0;
     default:
       return 0;
-  }
-}
-
-function getPhaseLabel(phase: SyncPhase): string {
-  const labels: Record<string, string> = {
-    Idle: "Idle",
-    SyncingHeaders: "Downloading Headers",
-    SyncingFruitHeaders: "Downloading Fruit Headers",
-    SyncingLeaves: "Processing Leaves",
-    DownloadingState: "Downloading State",
-    ExecutingFromCheckpoint: "Executing Blocks",
-    Synced: "Synced",
-    Failed: "Failed",
-  };
-  return labels[phase] || phase;
-}
-
-function getPhaseDetails(phase: SyncPhase, progress: SyncProgress): string {
-  switch (phase) {
-    case "SyncingHeaders":
-      return `${(progress.headersReceived ?? 0).toLocaleString()} / ${(progress.targetHeaders ?? 0).toLocaleString()} headers`;
-    case "SyncingFruitHeaders":
-      return `${(progress.stemsComplete ?? 0).toLocaleString()} / ${((progress.stemsComplete ?? 0) + (progress.stemsPending ?? 0)).toLocaleString()} validated`;
-    case "SyncingLeaves":
-      return `${(progress.leavesReceived ?? 0).toLocaleString()} / ${(progress.totalLeaves ?? 0).toLocaleString()} leaves`;
-    case "DownloadingState":
-      return `${(progress.downloadedChunks ?? 0).toLocaleString()} / ${(progress.totalChunks ?? 0).toLocaleString()} chunks`;
-    case "ExecutingFromCheckpoint":
-      return `${(progress.blocksExecuted ?? 0).toLocaleString()} / ${((progress.targetHeight ?? 0) - (progress.pivotHeight ?? 0)).toLocaleString()} blocks`;
-    default:
-      return "";
   }
 }
 
@@ -258,7 +268,7 @@ const PhaseStep = React.memo(function PhaseStep({
   nextPhaseCompleted: boolean;
 }) {
   const Icon = PHASE_ICONS[phase.id] ?? FileStack;
-  const colors = PHASE_COLORS[phase.id] ?? PHASE_COLORS.SyncingHeaders;
+  const colors = PHASE_COLORS[phase.id] ?? PHASE_COLORS.syncing_headers;
   const isCompleted = status === "completed";
 
   return (
@@ -311,17 +321,17 @@ const PhaseStep = React.memo(function PhaseStep({
 export function SyncProgressPanel({ progress }: SyncProgressPanelProps) {
   // Determine which sync path we're on
   const isStateSyncPath =
-    progress.phase === "DownloadingState" ||
-    progress.phase === "ExecutingFromCheckpoint" ||
-    progress.downloadedChunks !== undefined;
+    progress.phase === "downloading_state" ||
+    progress.phase === "reconciling_utxos" ||
+    progress.phase === "executing_to_tip";
 
   const phases = isStateSyncPath ? STATE_SYNC_PHASES : FULL_SYNC_PHASES;
   // The store's flag folds the node's chain-health verdict into the phase: a
-  // caught-up node that restarts with nothing to fetch never leaves `Idle`,
+  // caught-up node that restarts with nothing to fetch never leaves `idle`,
   // and reads synced here only once that verdict says it is keeping up.
   const isSynced = useBlockchainStore((s) => s.isSynced);
-  const isIdle = progress.phase === "Idle" && !isSynced;
-  const isFailed = progress.phase === "Failed";
+  const isIdle = progress.phase === "idle" && !isSynced;
+  const isFailed = progress.phase === "failed";
   const isActive = !isSynced && !isIdle && !isFailed;
 
   const currentPhaseProgress = getPhaseProgress(progress.phase, progress);
@@ -382,7 +392,7 @@ export function SyncProgressPanel({ progress }: SyncProgressPanelProps) {
             {/* Phase label */}
             <div className="flex items-center justify-between">
               <span className="text-sm font-heading font-medium text-foreground">
-                {getPhaseLabel(progress.phase)}
+                {SYNC_PHASE_LABEL[progress.phase]}
               </span>
               <span className="text-sm font-mono tabular-nums text-foreground-secondary">
                 {currentPhaseProgress.toFixed(1)}%
@@ -395,7 +405,7 @@ export function SyncProgressPanel({ progress }: SyncProgressPanelProps) {
             {/* Stats row */}
             <div className="flex items-center justify-between text-xs">
               <span className="font-mono text-foreground-secondary">
-                {getPhaseDetails(progress.phase, progress)}
+                {syncPhaseDetail(progress)}
               </span>
               <div className="flex items-center gap-3">
                 {progress.itemsPerSecond !== undefined && (
@@ -424,7 +434,7 @@ export function SyncProgressPanel({ progress }: SyncProgressPanelProps) {
           <div className="mt-2 p-3 chamfered-sm bg-success/10 flex items-center justify-center">
             <Check className="h-4 w-4 text-success mr-2" />
             <span className="text-sm font-heading text-success">
-              {progress.phase === "Synced"
+              {progress.phase === "synced"
                 ? "Blockchain fully synchronized"
                 : "Chain is current with connected peers"}
             </span>

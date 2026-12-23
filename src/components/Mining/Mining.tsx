@@ -33,7 +33,7 @@ import { StatusBadge } from "@/components/common";
 import { TourButton } from "@/components/Tour";
 import { useMiningStore, useUiStore, useWalletStore } from "@/stores";
 import { tauriCommand, tauriCommandSafe } from "@/hooks";
-import { formatHashRateMH, formatDuration, formatTimeAgo, cn } from "@/lib/utils";
+import { formatHashRate, formatDuration, formatTimeAgo, cn } from "@/lib/utils";
 import type { MinedBlock, MiningStatus } from "@/types";
 
 // Time window options for hash rate chart
@@ -490,7 +490,7 @@ export default function Mining() {
                   <Activity className={cn("h-3.5 w-3.5", isActive ? "text-success" : "text-foreground-muted")} />
                 </div>
                 <span className="text-xl font-heading font-bold tabular-nums">
-                  {formatHashRateMH(isActive ? stats.hashRateMH : 0)}
+                  {formatHashRate(isActive ? stats.hashRateHps : 0)}
                 </span>
               </div>
             </div>
@@ -565,11 +565,11 @@ export default function Mining() {
             <CardTitle className="text-sm font-heading font-medium tracking-wide text-foreground-secondary">
               STEMS FOUND
             </CardTitle>
-            <Badge variant="stem" shape="hexagon" faceted>{stats.stemsFound}</Badge>
+            <Badge variant="stem" shape="hexagon" faceted>{stats.stemsMined}</Badge>
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-heading font-bold tabular-nums">
-              {stats.stemsFound}
+              {stats.stemsMined}
             </div>
           </CardContent>
         </Card>
@@ -579,11 +579,11 @@ export default function Mining() {
             <CardTitle className="text-sm font-heading font-medium tracking-wide text-foreground-secondary">
               LEAVES FOUND
             </CardTitle>
-            <Badge variant="leaf" shape="hexagon" faceted>{stats.leavesFound}</Badge>
+            <Badge variant="leaf" shape="hexagon" faceted>{stats.leavesMined}</Badge>
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-heading font-bold tabular-nums">
-              {stats.leavesFound}
+              {stats.leavesMined}
             </div>
           </CardContent>
         </Card>
@@ -619,7 +619,7 @@ export default function Mining() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
             <div>
               <p className="text-foreground-muted font-heading tracking-wide text-xs">UPTIME</p>
-              <p className="font-heading font-medium">{isActive ? formatDuration(stats.uptime) : "—"}</p>
+              <p className="font-heading font-medium">{isActive ? formatDuration(stats.miningUptimeSeconds) : "—"}</p>
             </div>
             <div>
               <p className="text-foreground-muted font-heading tracking-wide text-xs">ACTIVE THREADS</p>
@@ -627,13 +627,13 @@ export default function Mining() {
             </div>
             <div>
               <p className="text-foreground-muted font-heading tracking-wide text-xs">TOTAL BLOCKS</p>
-              <p className="font-heading font-medium">{isActive ? stats.stemsFound + stats.leavesFound : "—"}</p>
+              <p className="font-heading font-medium">{isActive ? stats.stemsMined + stats.leavesMined : "—"}</p>
             </div>
             <div>
               <p className="text-foreground-muted font-heading tracking-wide text-xs">EFFICIENCY</p>
               <p className="font-heading font-medium">
                 {!isActive ? "—" : stats.staleBlocks > 0
-                  ? `${(((stats.stemsFound + stats.leavesFound) / (stats.stemsFound + stats.leavesFound + stats.staleBlocks)) * 100).toFixed(1)}%`
+                  ? `${(((stats.stemsMined + stats.leavesMined) / (stats.stemsMined + stats.leavesMined + stats.staleBlocks)) * 100).toFixed(1)}%`
                   : "100%"}
               </p>
             </div>

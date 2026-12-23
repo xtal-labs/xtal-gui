@@ -3,13 +3,13 @@ import { Zap } from "lucide-react";
 import { WidgetIcon, WidgetShell } from "@/components/Dashboard/WidgetShell";
 import { VALUE_SIZE_CLASSES } from "@/components/Dashboard/sizing";
 import { useMiningStore } from "@/stores";
-import { formatHashRateMH, formatDuration, cn } from "@/lib/utils";
+import { formatHashRate, formatDuration, cn } from "@/lib/utils";
 import type { WidgetProps } from "./registry";
 
 export default function MiningWidget({ size, shellProps }: WidgetProps) {
   const miningStats = useMiningStore((s) => s.stats);
   const isMining = useMiningStore((s) => s.isActive);
-  const blocksFound = miningStats.stemsFound + miningStats.leavesFound;
+  const blocksFound = miningStats.stemsMined + miningStats.leavesMined;
 
   return (
     <WidgetShell
@@ -24,11 +24,11 @@ export default function MiningWidget({ size, shellProps }: WidgetProps) {
       {...shellProps}
     >
       <div className={cn("font-heading font-bold tabular-nums", VALUE_SIZE_CLASSES[size])}>
-        {isMining ? formatHashRateMH(miningStats.hashRateMH) : "--"}
+        {isMining ? formatHashRate(miningStats.hashRateHps) : "--"}
       </div>
       <p className="text-xs text-foreground-muted mt-1 font-mono">
         {isMining
-          ? `${formatDuration(miningStats.uptime)} uptime • ${blocksFound} block${blocksFound !== 1 ? "s" : ""} found`
+          ? `${formatDuration(miningStats.miningUptimeSeconds)} uptime • ${blocksFound} block${blocksFound !== 1 ? "s" : ""} found`
           : "Mining stopped"
         }
       </p>

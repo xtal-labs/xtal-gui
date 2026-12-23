@@ -964,35 +964,6 @@ fn staking_earnings(
 // Fruit Production Rate Statistics
 // ============================================================================
 
-/// Current production statistics for each fruit type.
-/// Shows dynamic difficulty (adjusts each epoch) and expected production rates.
-#[derive(Debug, Clone, Serialize)]
-pub struct FruitProductionStats {
-    pub fruit_type: String,
-    pub emoji: String,
-    pub min_stake: Shards,
-    pub target_interval_secs: u64,
-
-    // Dynamic difficulty (current epoch)
-    pub current_difficulty_bits: u32,
-    pub expected_time_secs: u64,
-    pub expected_time_label: String,
-    pub expected_fruits_per_hour: String,
-    pub expected_stems_label: String,
-    pub win_probability_label: String,
-    pub network_stake_units: u64,
-
-    // Reference difficulty (for comparison)
-    pub reference_difficulty_bits: u32,
-
-    // Personalized stats (when validator address is provided)
-    pub personal_expected_time_secs: Option<u64>,
-    pub personal_expected_time_label: Option<String>,
-    pub personal_expected_fruits_per_hour: Option<String>,
-    pub personal_expected_stems_label: Option<String>,
-    pub personal_win_probability_label: Option<String>,
-}
-
 /// Chain-derived difficulty for one historical epoch.
 #[derive(Debug, Clone, Serialize)]
 pub struct FruitDifficultyEpochPoint {
@@ -1039,51 +1010,17 @@ pub async fn get_fruit_difficulty_history(
         .collect()
 }
 
-/// Adapt the shared node outlook to the existing GUI field names and labels.
-fn fruit_production_stats(fruit: FruitDifficultyInfo) -> Result<FruitProductionStats, String> {
-    let fruit_type = parse_fruit_type(&fruit.fruit_type)?;
-    let personal = fruit
-        .validator
-        .and_then(|validator| validator.validator_estimate);
-    let network = fruit.network_estimate;
-    Ok(FruitProductionStats {
-        fruit_type: fruit.fruit_type,
-        emoji: fruit_to_emoji(fruit_type),
-        min_stake: fruit.min_stake,
-        target_interval_secs: fruit.target_interval_secs,
-        current_difficulty_bits: fruit.base_difficulty_bits,
-        expected_time_secs: network.expected_time_secs,
-        expected_time_label: network.expected_time_label,
-        expected_fruits_per_hour: network.expected_fruits_per_hour,
-        expected_stems_label: network.expected_stems_label,
-        win_probability_label: network.win_probability_label,
-        network_stake_units: fruit.network_stake_units,
-        reference_difficulty_bits: fruit.reference_difficulty_bits,
-        personal_expected_time_secs: personal
-            .as_ref()
-            .map(|estimate| estimate.expected_time_secs),
-        personal_expected_time_label: personal
-            .as_ref()
-            .map(|estimate| estimate.expected_time_label.clone()),
-        personal_expected_fruits_per_hour: personal
-            .as_ref()
-            .map(|estimate| estimate.expected_fruits_per_hour.clone()),
-        personal_expected_stems_label: personal
-            .as_ref()
-            .map(|estimate| estimate.expected_stems_label.clone()),
-        personal_win_probability_label: personal.map(|estimate| estimate.win_probability_label),
-    })
-}
-
 /// Per-type lottery opportunities at measured chain cadence, using the same
 /// epoch-effective stake and derived difficulty as REST, RPC, and WebSocket.
+/// These are the rows of the WebSocket's `validator_network_stats`, with
+/// `validator` filled in when an address is given.
 /// Personal estimates work for any valid validator address, whether loaded here
 /// or not. Derivation failures are surfaced instead of inventing reference rates.
 #[tauri::command]
 pub async fn get_fruit_production_stats(
     state: State<'_, AppState>,
     address: Option<String>,
-) -> Result<Vec<FruitProductionStats>, String> {
+) -> Result<Vec<FruitDifficultyInfo>, String> {
     let report = build_fruit_difficulty_report(
         state.services.blockchain().as_ref(),
         &FruitDifficultyRequest {
@@ -1092,22 +1029,21 @@ pub async fn get_fruit_production_stats(
         },
     )
     .map_err(|error| error.to_string())?;
-    report
-        .fruits
-        .into_iter()
-        .map(fruit_production_stats)
-        .collect()
+    Ok(report.fruits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        fruit_production_stats, mature_stake_amount, staking_earnings, validator_balance_info,
-        TransactionRecord, TransactionType,
+        mature_stake_amount, staking_earnings, validator_balance_info, TransactionRecord,
+        TransactionType,
     };
     use std::collections::BTreeMap;
     use xtal::config::CONTRACT_ADDRESS;
     use xtal::fruit::codec::Encode;
+    use xtal::fruit::production::{
+        estimate_production_rate, FruitDifficultyInfo, ValidatorFruitDifficultyInfo,
+    };
     use xtal::fruit::spec::get_spec;
     use xtal::fruit::FruitType;
     use xtal::interfaces::UtxoData;
@@ -1253,56 +1189,56 @@ mod tests {
         );
     }
 
+    /// The rows are the node's own type, and the page reads them by these keys.
     #[test]
-    fn estimate_adapter_preserves_personal_outlook_and_ineligibility() {
-        use xtal::fruit::production::{
-            estimate_production_rate, FruitDifficultyInfo, ValidatorFruitDifficultyInfo,
-        };
-        let spec = get_spec(FruitType::Apple);
-        let network = estimate_production_rate(spec.reference_difficulty_bits, 80, 1, 1);
-        let personal = estimate_production_rate(spec.reference_difficulty_bits, 40, 1, 1);
-        let make_fruit = |estimate: Option<xtal::fruit::production::ProductionRateEstimate>| {
-            FruitDifficultyInfo {
-                fruit_type: "Apple".into(),
-                min_stake: spec.min_stake_threshold.into(),
-                target_interval_secs: spec.target_interval_secs.unwrap_or(60),
-                reference_difficulty_bits: spec.reference_difficulty_bits,
-                base_difficulty_bits: spec.reference_difficulty_bits,
-                base_target: "1".into(),
-                base_work: "1".into(),
-                network_stake_units: 1,
-                network_estimate: network.clone(),
-                validator: Some(ValidatorFruitDifficultyInfo {
-                    address: hex::encode(OWNER),
-                    stake: spec.min_stake_threshold.into(),
-                    stake_units: 1,
-                    eligible: estimate.is_some(),
-                    missing_stake: None,
-                    effective_difficulty_bits: None,
-                    effective_target: None,
-                    effective_work: None,
-                    validator_estimate: estimate,
-                }),
-                required_stake: None,
+    fn production_rows_have_the_keys_the_page_reads() {
+        let bits = get_spec(FruitType::Apple).reference_difficulty_bits;
+        let estimate = estimate_production_rate(bits, 80, 1, 1);
+        let row = serde_json::to_value(FruitDifficultyInfo {
+            fruit_type: "Apple".into(),
+            min_stake: Shards(AMOUNT),
+            target_interval_seconds: 60,
+            reference_difficulty_bits: format!("{bits:#x}"),
+            base_difficulty_bits: format!("{bits:#x}"),
+            base_target: "1".into(),
+            base_work: "1".into(),
+            network_stake_units: 1,
+            network_estimate: estimate.clone(),
+            validator: Some(ValidatorFruitDifficultyInfo {
+                address: hex::encode(OWNER),
+                effective_stake: Shards(AMOUNT),
+                stake_units: 1,
+                is_eligible: true,
+                missing_stake: None,
+                effective_difficulty_bits: None,
+                effective_target: None,
+                effective_work: None,
+                estimate: Some(estimate),
+            }),
+            required_stake: None,
+        })
+        .expect("row serializes");
+
+        for key in [
+            "fruit_type",
+            "min_stake",
+            "target_interval_seconds",
+            "base_difficulty_bits",
+            "reference_difficulty_bits",
+            "network_stake_units",
+        ] {
+            assert!(!row[key].is_null(), "{key}");
+        }
+        for estimate in [&row["network_estimate"], &row["validator"]["estimate"]] {
+            for key in [
+                "expected_interval_seconds",
+                "expected_interval_label",
+                "fruits_per_hour_label",
+                "expected_stems_label",
+                "win_probability_label",
+            ] {
+                assert!(!estimate[key].is_null(), "{key}");
             }
-        };
-        let stats = fruit_production_stats(make_fruit(Some(personal.clone())))
-            .expect("GUI estimate projection");
-        assert_eq!(stats.expected_time_secs, network.expected_time_secs);
-        assert_eq!(
-            stats.expected_fruits_per_hour,
-            network.expected_fruits_per_hour
-        );
-        assert_eq!(
-            stats.personal_expected_time_secs,
-            Some(personal.expected_time_secs)
-        );
-        assert_eq!(
-            stats.personal_win_probability_label,
-            Some(personal.win_probability_label)
-        );
-        let ineligible = fruit_production_stats(make_fruit(None)).expect("ineligible projection");
-        assert!(ineligible.personal_expected_time_secs.is_none());
-        assert!(ineligible.personal_expected_fruits_per_hour.is_none());
+        }
     }
 }

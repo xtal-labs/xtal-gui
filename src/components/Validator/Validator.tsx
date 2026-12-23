@@ -253,7 +253,7 @@ function FruitProductionRates({ stats, isLoading }: FruitProductionRatesProps) {
   if (stats.length === 0 && !isLoading) return null;
 
   const hasRows = stats.length > 0;
-  const hasPersonalStats = stats.some((s) => s.personalExpectedTimeSecs != null);
+  const hasPersonalStats = stats.some((s) => s.validator?.estimate);
 
   return (
     <Card variant="crystalline">
@@ -296,11 +296,12 @@ function FruitProductionRates({ stats, isLoading }: FruitProductionRatesProps) {
               </thead>
               <tbody>
                 {stats.map((s) => {
-                  const isDifficultyChanged = s.currentDifficultyBits !== s.referenceDifficultyBits;
+                  const isDifficultyChanged = s.baseDifficultyBits !== s.referenceDifficultyBits;
+                  const personal = s.validator?.estimate;
                   return (
                     <tr key={s.fruitType} className="border-b border-border/50">
                       <td className="py-2">
-                        <span className="mr-2">{s.emoji}</span>
+                        <span className="mr-2">{getFruitColor(s.fruitType).emoji}</span>
                         <span className="font-heading">{s.fruitType}</span>
                       </td>
                       <td className="text-right font-mono tabular-nums">
@@ -311,7 +312,7 @@ function FruitProductionRates({ stats, isLoading }: FruitProductionRatesProps) {
                           "font-mono text-xs tabular-nums",
                           isDifficultyChanged && "text-warning"
                         )}>
-                          0x{s.currentDifficultyBits.toString(16)}
+                          {s.baseDifficultyBits}
                         </span>
                         {isDifficultyChanged && (
                           <span className="ml-1 text-xs text-foreground-muted">*</span>
@@ -319,22 +320,20 @@ function FruitProductionRates({ stats, isLoading }: FruitProductionRatesProps) {
                       </td>
                       {hasPersonalStats && (
                         <td className="text-right font-mono tabular-nums font-semibold text-primary">
-                          {s.personalExpectedTimeLabel != null
-                            ? `~${s.personalExpectedTimeLabel}`
-                            : "—"}
+                          {personal ? `~${personal.expectedIntervalLabel}` : "—"}
                         </td>
                       )}
                       <td className={cn(
                         "text-right font-mono tabular-nums",
                         hasPersonalStats && "text-foreground-muted"
                       )}>
-                        {s.expectedTimeLabel}
+                        {s.networkEstimate.expectedIntervalLabel}
                       </td>
                       <td
                         className="text-right font-mono tabular-nums text-foreground-muted"
-                        title={`${s.expectedStemsLabel} | ${s.winProbabilityLabel}`}
+                        title={`${s.networkEstimate.expectedStemsLabel} | ${s.networkEstimate.winProbabilityLabel}`}
                       >
-                        {s.expectedFruitsPerHour}
+                        {s.networkEstimate.fruitsPerHourLabel}
                       </td>
                     </tr>
                   );
@@ -1425,11 +1424,9 @@ export default function Validator() {
                     fruitsProduced={prod.fruitsProduced}
                     onToggle={(active) => handleToggleFruit(prod.fruitType, active)}
                     isLoading={loadingFruit === prod.fruitType}
-                    expectedTimeSecs={stats?.expectedTimeSecs}
-                    personalExpectedTimeSecs={stats?.personalExpectedTimeSecs}
-                    expectedTimeLabel={stats?.expectedTimeLabel}
-                    personalExpectedTimeLabel={stats?.personalExpectedTimeLabel}
-                    targetIntervalSecs={stats?.targetIntervalSecs}
+                    networkEstimate={stats?.networkEstimate}
+                    personalEstimate={stats?.validator?.estimate}
+                    targetIntervalSeconds={stats?.targetIntervalSeconds}
                     difficultyHistory={fruitDifficultyHistory[prod.fruitType] ?? []}
                     maxSizeBytes={fruitSpecs.find((s) => s.fruitType === prod.fruitType)?.maxSizeBytes}
                     maxFuel={fruitSpecs.find((s) => s.fruitType === prod.fruitType)?.maxFuel}
@@ -1489,8 +1486,8 @@ export default function Validator() {
                     const color = getFruitColor(fruit.fruitType);
                     return (
                       <button
-                        key={`${fruit.fruitHash}-${index}`}
-                        onClick={() => handleOpenFruitDetail(fruit.fruitHash, fruit.stemHash)}
+                        key={`${fruit.hash}-${index}`}
+                        onClick={() => handleOpenFruitDetail(fruit.hash, fruit.anchorStemHash)}
                         className={cn(
                           "w-full flex items-center justify-between p-3 rounded-lg border",
                           "transition-colors cursor-pointer text-left",
@@ -1504,14 +1501,18 @@ export default function Validator() {
                           <span className="text-lg leading-none">{color.emoji}</span>
                           <div>
                             <p className="font-mono text-sm font-medium">
-                              {fruit.fruitHash.slice(0, 16)}...
+                              {fruit.hash.slice(0, 16)}...
                             </p>
                             <p className="text-xs text-foreground-muted flex items-center gap-2">
                               <span className={cn("font-heading", color.icon)}>{fruit.fruitType}</span>
-                              <span className="opacity-50">|</span>
-                              <span>
-                                {fruit.transactionCount} tx{fruit.transactionCount !== 1 ? "s" : ""}
-                              </span>
+                              {fruit.transactionCount !== null && (
+                                <>
+                                  <span className="opacity-50">|</span>
+                                  <span>
+                                    {fruit.transactionCount} tx{fruit.transactionCount !== 1 ? "s" : ""}
+                                  </span>
+                                </>
+                              )}
                             </p>
                           </div>
                         </div>

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { snakeToCamel } from "../src/lib/caseConvert";
 import { useMiningStore } from "../src/stores/miningStore";
-import type { MiningStats, MiningStatus } from "../src/types";
+import type { MiningStats, MiningStatus, WsMiningStats } from "../src/types";
 
 Object.assign(globalThis, { window: {} });
 const state = useMiningStore.getState;
 const idle = state().stats;
-const running = { ...idle, isRunning: true, hashRate: 1e6, hashRateMH: 1, stemsFound: 2, uptime: 30 };
+const running = { ...idle, isMining: true, hashRateHps: 1e6, stemsMined: 2, miningUptimeSeconds: 30 };
 const status: MiningStatus = {
   isActive: true, walletName: "miner", miningAddress: null, threads: 3, maxThreads: 8,
 };
@@ -55,6 +56,18 @@ test("a stats snapshot without the WebSocket running flag cannot flip the button
   assert.equal(state(), before);
 });
 
+test("a mining_stats frame from the node fills every counter", () => {
+  const frame: WsMiningStats = {
+    is_mining: true, hash_rate_hps: 1e6, stems_mined: 2, leaves_mined: 1,
+    stale_blocks: 3, mining_uptime_seconds: 30, thread_utilization_pct: 90,
+  };
+  state().setStats(snakeToCamel<MiningStats>(frame));
+  assert.equal(state().isActive, true);
+  for (const key of Object.keys(idle) as Array<keyof MiningStats>) {
+    assert.ok(state().stats[key], key);
+  }
+});
+
 test("stop preserves history and ignores stale running frames until live confirmation", async () => {
   mockIPC((command) => {
     assert.equal(command, "stop_mining");
@@ -64,15 +77,15 @@ test("stop preserves history and ignores stale running frames until live confirm
   state().setStats(running);
   const history = state().hashRateHistory;
   await state().toggleMining(null);
-  state().setStats({ ...running, uptime: 31 });
+  state().setStats({ ...running, miningUptimeSeconds: 31 });
   state().setStatus(status);
   assert.equal(state().isActive, false);
   assert.equal(state().miningWalletName, null);
-  assert.equal(state().stats.hashRate, 0);
+  assert.equal(state().stats.hashRateHps, 0);
   assert.equal(state().hashRateHistory, history);
-  state().setStats({ ...running, isRunning: false, uptime: 32 });
+  state().setStats({ ...running, isMining: false, miningUptimeSeconds: 32 });
   const stopped = state();
-  state().setStats({ ...running, isRunning: false, uptime: 33 });
+  state().setStats({ ...running, isMining: false, miningUptimeSeconds: 33 });
   assert.equal(state(), stopped);
   state().setStats(running);
   assert.equal(state().isActive, true);
