@@ -962,7 +962,10 @@
     position: absolute;
     inset: 0;
     border: 1px solid transparent;
-    background: linear-gradient(
+    /* border-image never paints the interior. Do not go back to a full-size
+       gradient hollowed out with mask-composite: if WebKit drops that mask,
+       the gradient covers the card and greys out its content. */
+    border-image: linear-gradient(
         135deg,
         hsl(var(--crystal-facet-light) / 0.3) 0%,
         hsl(var(--border)) 25%,
@@ -970,12 +973,7 @@
         hsl(var(--border)) 75%,
         hsl(var(--crystal-facet-dark) / 0.2) 100%
       )
-      border-box;
-    -webkit-mask:
-      linear-gradient(#fff 0 0) padding-box,
-      linear-gradient(#fff 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
+      1;
     pointer-events: none;
   }
 }
