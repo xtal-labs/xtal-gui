@@ -44,7 +44,7 @@ Config is persisted at `~/.crystal/config.toml`.
 
 ### Frontend (src/)
 
-- **React 18 + TypeScript** with Vite bundler
+- **React 19 + TypeScript** with Vite bundler
 - **State management**: Zustand stores, one per domain (`blockchainStore`, `walletStore`, `miningStore`, `validatorStore`, `networkStore`, `uiStore`)
 - **UI**: Radix UI primitives + Tailwind CSS + custom Crystal themes ("amethyst" dark, "celestite" light)
 - **Path alias**: `@` maps to `./src`
@@ -60,7 +60,7 @@ Config is persisted at `~/.crystal/config.toml`.
 - `state.rs` — `AppState` (node services, sync state, wallet) and `SetupState`
 - `events.rs` — Event broadcaster monitoring blockchain/mempool/wallet changes
 - `config.rs` — GuiConfig persistence (TOML)
-- `commands/` — Tauri IPC command handlers (~70+ commands):
+- `commands/` — Tauri IPC command handlers:
   - `blockchain.rs` — Chain info, blocks, sync status
   - `wallet.rs` — Wallet file ops, balances, transactions
   - `mining.rs` — Start/stop mining, stats
@@ -84,20 +84,18 @@ Zustand store update ← ← ← ← ← ← ← ← ← ← ← ← ← ← ←
 React re-render
 ```
 
-### Crystal Blockchain Concepts
+### Domain Terms in the UI
 
-- **Stems** (🌿): Lightweight PoW blocks (~40s) — execute contracts, cache results
-- **Leaves** (🍃): Heavyweight PoW blocks (~10min) — finalize state to disk
-- **Fruits** (🍎🍊🍑): PoS blocks — parallel transaction sharding
-- **XTAL**: Native currency (1 XTAL = 10^9 shards)
-- Block summaries use a discriminated union: `BlockSummary = StemSummary | LeafSummary`
+- **Stems** (🌿) and **leaves** (🍃) are the two mined block types: `BlockSummary = StemSummary | LeafSummary`, a discriminated union
+- **Fruits** (🍎🍊🍑) are the blocks validators produce
+- Amounts display in **XTAL**; 1 XTAL = 10^9 shards
+
+For how consensus works, see `../docs/ARCHITECTURE.md` in the parent `xtal` repo.
 
 ### Monetary Amounts Across IPC
 
 Shard-denominated amounts cross the Tauri boundary as **decimal strings**, never as JSON numbers.
-JavaScript has no integer type, so a JSON number is an IEEE-754 double, exact only to 2^53−1 ≈
-9.007×10¹⁵ shards. Total supply is 4.2×10¹⁶ shards — 4.66× that ceiling — and a single balance
-crosses it at ~9,007,199 XTAL, where `JSON.parse` silently rounds.
+Large balances exceed 2^53−1 shards, and `JSON.parse` silently rounds numbers above that.
 
 **Use `xtal::shards::Shards` in both directions — including command parameters.** Neither compiler
 checks command arguments: TypeScript does not type `invoke()` args against Rust signatures, and Rust
@@ -124,8 +122,6 @@ For the XTAL-decimal commands, send the raw string the user typed — do **not**
 `parseXtalToShards`, or the backend will scale it a second time.
 
 ### Import Best Practices
-
-Follow the same import rules as the parent `xtal` crate (see `../CLAUDE.md`):
 
 - **Never use inline imports** inside function bodies — always add `use` statements at the top of the file
 - Import ordering: std → external crates → `xtal::` → local `crate::`
@@ -190,11 +186,3 @@ Rules:
 - **Heavy / side-by-side content** uses `grid-cols-1 md:grid-cols-2 lg:grid-cols-N` (see `Dashboard.tsx` as the reference). Avoid static multi-col grids with no breakpoint.
 - **Compact stat strips** of short values (≤3 items) may stay multi-col at all widths.
 - **Side panels** (`SidePanelShell`) render at a fixed ~420–480px regardless of viewport, so their internal grids are sized by column count (cap at 3, loosen to 2 on mid widths with `grid-cols-2 lg:grid-cols-3`), **not** viewport breakpoints.
-
-### Key Dependencies
-
-- `xtal` (path = "..") — Core blockchain library
-- `tauri` v2 — Desktop framework
-- `tokio` — Async runtime
-- `zustand` — Frontend state management
-- `@radix-ui/*` — UI component primitives
