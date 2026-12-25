@@ -13,7 +13,6 @@ export interface StartupErrorInfo {
 export type StartupStage =
   | "opening_database"
   | "bootstrap"
-  | "tx_index"
   | "initializing_network"
   | "starting_services"
   | "ready"

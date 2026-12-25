@@ -26,7 +26,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuild
 use tauri::{AppHandle, LogicalSize, Manager};
 use tokio::runtime::Runtime;
 
-use xtal::blockchain::{BootstrapPhase, BootstrapProgress};
+use xtal::blockchain::BootstrapProgress;
 use xtal::config::{CliConfig, Config as NodeConfig, LoggingConfig};
 use xtal::node::builder::NodeBuilder;
 use xtal::node::services::Services;
@@ -1038,7 +1038,6 @@ struct NodeThread {
 /// and the thread handle immediately — does NOT block.
 fn spawn_node_thread(node_config: &NodeConfig) -> NodeThread {
     let network = node_config.network_type;
-    let txindex = node_config.storage.enable_tx_index;
 
     // Channels for communication with the GUI thread
     let (services_tx, services_rx) = std::sync::mpsc::channel::<(Arc<Services>, u16)>();
@@ -1104,25 +1103,12 @@ fn spawn_node_thread(node_config: &NodeConfig) -> NodeThread {
                 let (bootstrap_progress_tx, mut bootstrap_progress_rx) =
                     tokio::sync::watch::channel::<Option<BootstrapProgress>>(None);
                 let bridge_progress_tx = progress_tx.clone();
-                let show_txindex_stage = txindex;
                 tokio::spawn(async move {
-                    let mut txindex_announced = false;
                     while bootstrap_progress_rx.changed().await.is_ok() {
                         let Some(progress) = bootstrap_progress_rx.borrow().clone() else {
                             continue;
                         };
-                        let _ = bridge_progress_tx.send(StartupUpdate::Bootstrap(progress.clone()));
-                        if show_txindex_stage
-                            && !txindex_announced
-                            && progress.phase == BootstrapPhase::Complete
-                        {
-                            txindex_announced = true;
-                            let _ = bridge_progress_tx.send(StartupUpdate::Stage {
-                                stage: StartupStage::TxIndex,
-                                message: "Building transaction index...".to_string(),
-                                percent: 92,
-                            });
-                        }
+                        let _ = bridge_progress_tx.send(StartupUpdate::Bootstrap(progress));
                     }
                 });
 

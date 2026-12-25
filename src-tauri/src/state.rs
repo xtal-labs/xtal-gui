@@ -187,7 +187,6 @@ pub enum StartupPhase {
 pub enum StartupStage {
     OpeningDatabase,
     Bootstrap,
-    TxIndex,
     InitializingNetwork,
     StartingServices,
     Ready,
