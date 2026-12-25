@@ -53,7 +53,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::commands::contract::decode_hex_address;
 use crate::commands::tx_detail_utils::{
-    extract_inputs, extract_transaction_details, known_coins, resolve_output, TransactionDetails,
+    extract_inputs, extract_transaction_details, known_coins, unspent_coin, TransactionDetails,
 };
 use crate::events::{emit_wallet_loaded, emit_wallet_unloaded, get_wallet_pkh_set};
 use crate::state::AppState;
@@ -2221,18 +2221,12 @@ fn record_utxo_inclusion(
     tip: u64,
     live_height: Option<u64>,
 ) -> Option<UtxoInclusion> {
-    // Try the saved leaf first, including for fully spent transactions on
-    // nodes without a tx index. Keep all fallbacks lazy.
+    // Try the saved leaf first. Keep all fallbacks lazy. The transaction index is for
+    // explorers and most nodes have none, so the wallet does not ask it.
     let saved = record.height();
-    let indexed = std::iter::once_with(|| {
-        let index = blockchain.get_transaction_index(&record.txid).ok()??;
-        // Index rows may store total or leaf heights. Resolve the hash
-        // and verify the txid on the canonical branch at that leaf height.
-        blockchain.get_indexed_leaf_height(&index.block_hash).ok()?
-    });
     let unspent = std::iter::once_with(|| {
         // A full send may have no wallet-owned change. A recipient's live
-        // output can still locate its leaf on a node without a tx index.
+        // output can still locate its leaf.
         if !record.is_outgoing() || live_height.is_some() {
             return None;
         }
@@ -2255,7 +2249,7 @@ fn record_utxo_inclusion(
     let candidates = saved
         .into_iter()
         .chain(live_height)
-        .chain(indexed.chain(unspent).chain(legacy).flatten());
+        .chain(unspent.chain(legacy).flatten());
     find_utxo_inclusion(&record.txid, tip, candidates, |h| {
         blockchain.get_leaf_by_height(h).ok().flatten()
     })
@@ -3272,8 +3266,8 @@ fn cage_deposit_amount(
 ) -> Option<u64> {
     amount_from_stored_inputs(stored_input_details).or_else(|| {
         let blockchain = blockchain?;
-        let (txid, output_index) = decode_cage_deposit_outpoint(call_tx)?;
-        resolve_output(blockchain, &txid, output_index).map(|coin| coin.amount)
+        let position = decode_cage_deposit_outpoint(call_tx)?;
+        unspent_coin(blockchain, &position).map(|coin| coin.amount)
     })
 }
 
@@ -3595,7 +3589,6 @@ fn resolve_confirmed_wallet_record_context(
 
     let mut tried_hashes = HashSet::new();
 
-    // The transaction index was already checked by resolve_transaction_context.
     if let Some(block) = blockchain
         .get_block_by_leaf_height(record_height)
         .map_err(|e| format!("Failed to get block by leaf height: {}", e))?
@@ -3659,9 +3652,10 @@ fn resolve_utxo_transaction_context(
 
 /// Find a transaction and where it is.
 ///
-/// `raw_tx_bytes` is what the wallet stored. Such a transaction is looked up on the
-/// chain first, and shown as pending if nothing places it. Any other one is taken from
-/// the pool first.
+/// `wallet_record` and `raw_tx_bytes` are what the wallet stored. Such a transaction is
+/// placed by the height that the wallet noted, and shown as pending if nothing places it.
+/// Any other one is taken from the pool first, then looked up in the transaction index,
+/// if this node has one.
 pub(crate) fn resolve_transaction_context(
     services: &Services,
     txid: &[u8; 32],
@@ -3683,9 +3677,12 @@ pub(crate) fn resolve_transaction_context(
         }
     }
 
-    let located = services
-        .locate_transaction(txid)
-        .map_err(|e| format!("Failed to look up transaction: {}", e))?;
+    let located = match wallet_record {
+        Some(_) => services.locate_unlisted_transaction(txid),
+        None => services
+            .locate_transaction(txid)
+            .map_err(|e| format!("Failed to look up transaction: {}", e))?,
+    };
     if let Some(located) = located {
         let tx = located.transaction.as_ref().clone();
         return Ok(match located.location {
@@ -3696,11 +3693,6 @@ pub(crate) fn resolve_transaction_context(
         });
     }
 
-    // A node without a transaction index cannot place a UTXO transaction by its hash.
-    let Some(stored_tx) = stored_tx else {
-        return resolve_utxo_transaction_context(blockchain, txid, current_leaf_height)?
-            .ok_or_else(|| "Transaction not found".to_string());
-    };
     if let Some(record) = wallet_record {
         if let Some(context) =
             resolve_confirmed_wallet_record_context(blockchain, txid, record, current_leaf_height)?
@@ -3708,7 +3700,14 @@ pub(crate) fn resolve_transaction_context(
             return Ok(context);
         }
     }
-    Ok(pending_transaction_context(stored_tx, pending_timestamp))
+    // An output that is still unspent says which leaf created it.
+    if let Some(context) = resolve_utxo_transaction_context(blockchain, txid, current_leaf_height)?
+    {
+        return Ok(context);
+    }
+    stored_tx
+        .map(|tx| pending_transaction_context(tx, pending_timestamp))
+        .ok_or_else(|| "Transaction not found".to_string())
 }
 
 /// The receipt of the run that counted, if the stem that ran it is on the chain.

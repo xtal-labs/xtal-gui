@@ -6,7 +6,6 @@ use xtal::address_format::{format_script_address, format_utxo_address, parse_utx
 use xtal::blockchain::Blockchain;
 use xtal::config::CONTRACT_ADDRESS;
 use xtal::crypto::hash_public_key;
-use xtal::interfaces::ChainDataProvider;
 use xtal::node::services::Services;
 use xtal::script::{
     extract_p2sh_redeem_script, extract_pubkey_from_script_sig, p2sh_script_hash,
@@ -33,9 +32,8 @@ pub struct TransactionDetails {
 /// The coins a transaction spends, and the one a CAGE deposit brings in, as far as
 /// they are known. `leaf` is the leaf that holds the transaction.
 ///
-/// The undo record of that leaf has them all. What it cannot answer is looked for in
-/// the transactions that created the coins, and then in `stored`, the wallet's own
-/// note of the inputs.
+/// The undo record of that leaf has them all. What it cannot answer is looked for among
+/// the unspent coins, and then in `stored`, the wallet's own note of the inputs.
 pub fn known_coins(
     services: &Services,
     tx: &Transaction,
@@ -56,7 +54,7 @@ pub fn known_coins(
     let spent = tx.input_refs().map(|(txid, index)| (*txid, index));
     for position in spent.chain(deposit) {
         if let Entry::Vacant(unknown) = coins.entry(position) {
-            let coin = resolve_output(services.blockchain(), &position.0, position.1)
+            let coin = unspent_coin(services.blockchain(), &position)
                 .or_else(|| stored_coin(&stored, &position));
             if let Some(coin) = coin {
                 unknown.insert(coin);
@@ -82,16 +80,10 @@ fn stored_coin(stored: &[InputDetail], (txid, index): &([u8; 32], u16)) -> Optio
     })
 }
 
-/// An output that is still unspent, or that the transaction index leads to.
-pub fn resolve_output(blockchain: &Blockchain, txid: &[u8; 32], index: u16) -> Option<TxOut> {
-    if let Ok(Some(coin)) = blockchain.get_utxo(txid, index) {
-        return Some(coin.into());
-    }
-    let source = blockchain.get_transaction(txid).ok().flatten()?;
-    source
-        .utxo_outputs()
-        .get(usize::from(index))
-        .map(|output| (*output).clone())
+/// An output that is still unspent.
+pub fn unspent_coin(blockchain: &Blockchain, (txid, index): &([u8; 32], u16)) -> Option<TxOut> {
+    let coin = blockchain.get_utxo(txid, *index).ok()??;
+    Some(coin.into())
 }
 
 /// What a transaction's inputs are worth, or `None` if one of them is not known.
