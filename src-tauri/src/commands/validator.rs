@@ -369,18 +369,7 @@ fn validator_balance_info(
 
 /// Helper function to parse fruit type from string
 fn parse_fruit_type(s: &str) -> Result<FruitType, String> {
-    match s.to_lowercase().as_str() {
-        "grape" => Ok(FruitType::Grape),
-        "kiwi" => Ok(FruitType::Kiwi),
-        "apple" => Ok(FruitType::Apple),
-        "pineapple" => Ok(FruitType::Pineapple),
-        "watermelon" => Ok(FruitType::Watermelon),
-        "pear" => Ok(FruitType::Pear),
-        "orange" => Ok(FruitType::Orange),
-        "peach" => Ok(FruitType::Peach),
-        "strawberry" => Ok(FruitType::Strawberry),
-        _ => Err(format!("Unknown fruit type: {}", s)),
-    }
+    s.parse().map_err(|_| format!("Unknown fruit type: {}", s))
 }
 
 // ============================================================================

@@ -5,7 +5,6 @@
 
 use xtal::shards::Shards;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -22,22 +21,19 @@ use xtal::fruit::StemProvider;
 use xtal::gas::TX_BASE_GAS;
 use xtal::mempool::TransactionSource;
 use xtal::script::extract_pkh_from_script;
-use xtal::storage::trie::RocksDBBackend;
-use xtal::storage::UnifiedMPT;
 use xtal::transaction::builders::{
     ContractCallTransactionBuilder, DEFAULT_SPONSORED_CALL_GAS, MIN_CALL_GAS,
 };
 use xtal::transaction::{CurrencyType, MAX_GAS_LIMIT, MIN_GAS_PRICE};
 use xtal::vm::abi::{content_cid_from_bytes, AbiValue, ContractAbi, ParamType, ABI_CID_KEY};
 use xtal::vm::cage_contract::{withdrawal_fee, CageConsumeUtxoCallData, CAGE_CONTRACT_ADDRESS};
-use xtal::vm::CrystalVm;
 
 use crate::commands::wallet::{
     format_sweep_failure, loaded_wallet, parse_vm_source, shorten_txid_like_tokens,
     withdrawal_plan_error_message, PlannedLegView, SubmittedSweepLeg, SweepFailure,
 };
 use crate::state::AppState;
-use xtal::wallet::contracts::cage::{CageWithdrawalQuote, CageWithdrawalRequest};
+use xtal::wallet::contracts::cage::{cage_fee_bps, CageWithdrawalQuote, CageWithdrawalRequest};
 use xtal::wallet::vm_contract::{ContractCallRequest, ContractDeployRequest};
 use xtal::wallet::vm_sweep::SweepGas;
 use xtal::wallet::WalletError;
@@ -133,11 +129,6 @@ pub struct ContractInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ContractStorageResult {
-    pub value: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct GasEstimate {
     pub gas_estimate: String,
     pub fee_estimate: String,
@@ -219,38 +210,6 @@ pub struct WithdrawToUtxoResponse {
 // ---------------------------------------------------------------------------
 use super::wallet::SendResult;
 
-// ---------------------------------------------------------------------------
-// Helper: parse fruit type string
-// ---------------------------------------------------------------------------
-fn parse_fruit_type(ft: &str) -> Option<FruitType> {
-    match ft.to_lowercase().as_str() {
-        "apple" => Some(FruitType::Apple),
-        "orange" => Some(FruitType::Orange),
-        "pear" => Some(FruitType::Pear),
-        "grape" => Some(FruitType::Grape),
-        "peach" => Some(FruitType::Peach),
-        "pineapple" => Some(FruitType::Pineapple),
-        "strawberry" => Some(FruitType::Strawberry),
-        "kiwi" => Some(FruitType::Kiwi),
-        "watermelon" => Some(FruitType::Watermelon),
-        _ => None,
-    }
-}
-
-fn fruit_type_name(ft: FruitType) -> &'static str {
-    match ft {
-        FruitType::Apple => "Apple",
-        FruitType::Orange => "Orange",
-        FruitType::Pear => "Pear",
-        FruitType::Grape => "Grape",
-        FruitType::Peach => "Peach",
-        FruitType::Pineapple => "Pineapple",
-        FruitType::Strawberry => "Strawberry",
-        FruitType::Kiwi => "Kiwi",
-        FruitType::Watermelon => "Watermelon",
-    }
-}
-
 pub(crate) fn decode_hex_address(addr: &str) -> Result<[u8; 20], String> {
     let hex_str = addr.strip_prefix("0x").unwrap_or(addr);
     let bytes =
@@ -326,10 +285,12 @@ pub async fn deploy_contract(
         return Err("WASM bytecode is empty".to_string());
     }
 
-    let ft = fruit_type
-        .as_deref()
-        .and_then(parse_fruit_type)
-        .unwrap_or(FruitType::Apple);
+    let ft = match fruit_type {
+        Some(name) => name
+            .parse()
+            .map_err(|_| format!("Unknown fruit type: {}", name))?,
+        None => FruitType::Apple,
+    };
 
     let wallet = loaded_wallet(&state)?;
 
@@ -389,7 +350,7 @@ pub async fn deploy_contract(
     // Cache ABI locally if provided
     if let Some((abi, _)) = &abi {
         if let Ok(mut cache) = state.abi_cache.lock() {
-            let _ = cache.put(&addr_hex, abi, "deployed", Some(fruit_type_name(ft)));
+            let _ = cache.put(&addr_hex, abi, "deployed", Some(ft.into()));
         }
     }
 
@@ -687,30 +648,6 @@ fn cage_sweep_wallet_error_message(error: WalletError) -> String {
     }
 }
 
-/// Reads the CAGE withdrawal fee rate from contract storage.
-///
-/// `__fee_basis_points` is stored little-endian. Shared by the planner and
-/// `get_cage_config` so the rate behind a quoted fee is always the one the
-/// contract will actually charge.
-fn read_cage_fee_bps(mpt: &UnifiedMPT) -> Result<u64, String> {
-    let raw = mpt
-        .get_storage(
-            &CAGE_CONTRACT_ADDRESS,
-            FruitType::Apple,
-            b"__fee_basis_points",
-        )
-        .map_err(|e| format!("Failed to read CAGE fee config: {}", e))?;
-
-    match raw {
-        Some(bytes) if bytes.len() >= 8 => Ok(u64::from_le_bytes(
-            bytes[..8]
-                .try_into()
-                .map_err(|_| "Invalid fee bps length")?,
-        )),
-        _ => Err("Failed to read CAGE withdrawal fee from contract storage".to_string()),
-    }
-}
-
 /// Plan a VM → UTXO withdrawal without submitting anything.
 ///
 /// Read-only: the library splits `amount` into one CAGE `withdraw` leg per
@@ -934,15 +871,8 @@ pub async fn get_cage_config(state: State<'_, AppState>) -> Result<CageConfig, S
     // Address from parent lib constant
     let address_hex = format!("0x{}", hex::encode(CAGE_CONTRACT_ADDRESS));
 
-    // Query current withdrawal fee bps from CAGE contract storage
-    let storage = state.services.storage();
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = Arc::new(UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?);
-
-    let withdraw_fee_bps = read_cage_fee_bps(&mpt)?;
+    let withdraw_fee_bps =
+        cage_fee_bps(state.services.blockchain().as_ref()).map_err(|e| e.to_string())?;
 
     Ok(CageConfig {
         address: address_hex,
@@ -979,53 +909,30 @@ pub async fn query_contract(
         None => vec![],
     };
 
-    let storage = state.services.storage();
-    let chain = state.services.blockchain();
-    let timestamp = chain
-        .get_latest_block()
-        .map_err(|e| format!("Failed to get latest block: {}", e))?
-        .map(|b| b.header.timestamp)
-        .unwrap_or(0);
+    let result = state
+        .services
+        .blockchain()
+        .simulate_call(
+            caller_addr,
+            contract_addr,
+            &method,
+            &call_data,
+            gas_limit.unwrap_or(500_000),
+        )
+        .map_err(|e| format!("Simulation failed: {}", e))?
+        .ok_or("Contract not found")?;
 
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = Arc::new(UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?);
-
-    let mut vm = CrystalVm::for_fruit_execution(
-        mpt,
-        storage.clone(),
-        chain.get_current_leaf_height(),
-        timestamp,
-        FruitType::Apple,
-        1,
-        [0u8; 32],
-    )
-    .map_err(|e| format!("VM init failed: {}", e))?;
-
-    let sim_gas = gas_limit.unwrap_or(500_000);
-
-    match vm.simulate_call(caller_addr, contract_addr, &method, &call_data, sim_gas) {
-        Ok(result) => Ok(QueryResult {
-            success: result.success,
-            return_data: hex::encode(&result.return_data),
-            gas_used: result.gas_used.to_string(),
-            error_message: result.error_message,
-            logs: result
-                .events
-                .iter()
-                .map(|ev| hex::encode(&ev.data))
-                .collect(),
-        }),
-        Err(e) => Ok(QueryResult {
-            success: false,
-            return_data: String::new(),
-            gas_used: "0".to_string(),
-            error_message: Some(format!("Simulation failed: {}", e)),
-            logs: vec![],
-        }),
-    }
+    Ok(QueryResult {
+        success: result.success,
+        return_data: hex::encode(&result.return_data),
+        gas_used: result.gas_used.to_string(),
+        error_message: result.error_message,
+        logs: result
+            .events
+            .iter()
+            .map(|ev| hex::encode(&ev.data))
+            .collect(),
+    })
 }
 
 /// Get basic info about a contract address
@@ -1036,16 +943,16 @@ pub async fn get_contract_info(
 ) -> Result<ContractInfo, String> {
     let addr = decode_hex_address(&contract_address)?;
 
-    let storage = state.services.storage();
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?;
+    let account = state
+        .services
+        .blockchain()
+        .state_at_stem_tip()
+        .map_err(|e| format!("State read failed: {}", e))?
+        .get_account(&addr)
+        .map_err(|e| format!("Account read failed: {}", e))?;
 
-    let account = mpt.get_account(&addr);
     match account {
-        Ok(Some(acc)) => {
+        Some(acc) => {
             let balance = acc.balances.get(&CurrencyType::XTAL).copied().unwrap_or(0);
             Ok(ContractInfo {
                 address: format!("0x{}", hex::encode(addr)),
@@ -1053,10 +960,10 @@ pub async fn get_contract_info(
                 is_contract: acc.code_hash.is_some(),
                 balance: balance.into(),
                 code_hash: acc.code_hash.map(hex::encode),
-                fruit_type: acc.fruit_type.map(fruit_type_name).map(String::from),
+                fruit_type: acc.fruit_type.map(|fruit| fruit.to_string()),
             })
         }
-        _ => Ok(ContractInfo {
+        None => Ok(ContractInfo {
             address: format!("0x{}", hex::encode(addr)),
             exists: false,
             is_contract: false,
@@ -1065,37 +972,6 @@ pub async fn get_contract_info(
             fruit_type: None,
         }),
     }
-}
-
-/// Read a single storage key from a contract
-#[tauri::command]
-pub async fn get_contract_storage_value(
-    state: State<'_, AppState>,
-    contract_address: String,
-    key: String,
-    fruit_type: Option<String>,
-) -> Result<ContractStorageResult, String> {
-    let addr = decode_hex_address(&contract_address)?;
-    let key_bytes = hex::decode(&key).map_err(|_| "Invalid key hex".to_string())?;
-    let ft = fruit_type
-        .as_deref()
-        .and_then(parse_fruit_type)
-        .unwrap_or(FruitType::Apple);
-
-    let storage = state.services.storage();
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?;
-
-    let value = mpt
-        .get_storage(&addr, ft, &key_bytes)
-        .map_err(|e| format!("Storage read failed: {}", e))?;
-
-    Ok(ContractStorageResult {
-        value: value.map(hex::encode),
-    })
 }
 
 /// Estimate gas for a contract call.
@@ -1170,9 +1046,16 @@ pub async fn load_contract_abi(
     state: State<'_, AppState>,
     contract_address: String,
 ) -> Result<Option<ContractAbi>, String> {
+    find_contract_abi(&state, &contract_address).await
+}
+
+async fn find_contract_abi(
+    state: &State<'_, AppState>,
+    contract_address: &str,
+) -> Result<Option<ContractAbi>, String> {
     let addr_hex = contract_address
         .strip_prefix("0x")
-        .unwrap_or(&contract_address)
+        .unwrap_or(contract_address)
         .to_uppercase();
 
     // 1. Check local cache
@@ -1183,17 +1066,14 @@ pub async fn load_contract_abi(
     }
 
     // 2. Read __abi_cid from contract storage
-    let addr = decode_hex_address(&contract_address)?;
-    let storage = state.services.storage();
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?;
-
-    let cid_value = mpt
-        .get_storage(&addr, FruitType::Apple, ABI_CID_KEY)
-        .unwrap_or(None);
+    let addr = decode_hex_address(contract_address)?;
+    let cid_value = state
+        .services
+        .blockchain()
+        .state_at_stem_tip()
+        .map_err(|e| format!("State read failed: {}", e))?
+        .get_contract_storage(&addr, ABI_CID_KEY)
+        .map_err(|e| format!("ABI lookup failed: {}", e))?;
 
     if let Some(cid_bytes) = cid_value {
         let cid_hex = hex::encode(&cid_bytes);
@@ -1352,93 +1232,6 @@ fn parse_string_to_abi_value(param_type: &ParamType, value: &str) -> Result<AbiV
     }
 }
 
-/// Load a contract's ABI from the local cache or on-chain `__abi_cid`.
-///
-/// Helper used by encode_contract_calldata to resolve the ABI for a given
-/// contract address.
-async fn load_contract_abi_for_encoding(
-    state: &State<'_, AppState>,
-    contract_address: &str,
-) -> Result<ContractAbi, String> {
-    let addr_hex = contract_address
-        .strip_prefix("0x")
-        .unwrap_or(contract_address)
-        .to_uppercase();
-
-    // 1. Check local cache
-    if let Ok(cache) = state.abi_cache.lock() {
-        if let Some(abi) = cache.get(&addr_hex) {
-            return Ok(abi.clone());
-        }
-    }
-
-    // 2. Read __abi_cid from contract storage
-    let addr = decode_hex_address(contract_address)?;
-    let storage = state.services.storage();
-    let backend = Box::new(RocksDBBackend::new(
-        storage.db.clone(),
-        "unified_state".to_string(),
-    ));
-    let mpt = UnifiedMPT::new(backend).map_err(|e| format!("MPT error: {}", e))?;
-
-    let cid_value = mpt
-        .get_storage(&addr, FruitType::Apple, ABI_CID_KEY)
-        .unwrap_or(None);
-
-    if let Some(cid_bytes) = cid_value {
-        let cid_hex = hex::encode(&cid_bytes);
-
-        // Check if any cached ABI matches this CID or content hash
-        if let Ok(cache) = state.abi_cache.lock() {
-            if let Some(entry) = cache.find_by_cid(&cid_hex) {
-                if let Some(abi) = cache.get(&entry.address) {
-                    return Ok(abi.clone());
-                }
-            }
-            if cid_bytes.len() == 36 {
-                let digest_hex = hex::encode(&cid_bytes[4..]);
-                if let Some(entry) = cache.find_by_content_hash(&digest_hex) {
-                    if let Some(abi) = cache.get(&entry.address) {
-                        return Ok(abi.clone());
-                    }
-                }
-            }
-        }
-
-        // 3. IPFS fallback
-        if let Some(ref ipfs) = state.ipfs_client {
-            match ipfs.fetch_abi(&cid_bytes).await {
-                Ok(json_str) => {
-                    let abi: ContractAbi = serde_json::from_str(&json_str)
-                        .map_err(|e| format!("Invalid ABI from IPFS: {}", e))?;
-                    abi.validate()
-                        .map_err(|e| format!("ABI from IPFS failed validation: {}", e))?;
-
-                    let fetched_cid = content_cid_from_bytes(json_str.as_bytes());
-                    if fetched_cid != cid_bytes {
-                        return Err("ABI from IPFS does not match on-chain CID".to_string());
-                    }
-
-                    if let Ok(mut cache) = state.abi_cache.lock() {
-                        let _ = cache.put(&addr_hex, &abi, "ipfs", None);
-                    }
-
-                    log::info!("ABI resolved from IPFS for contract {}", addr_hex);
-                    return Ok(abi);
-                }
-                Err(e) => {
-                    log::warn!("IPFS fetch failed for {}: {}", addr_hex, e);
-                }
-            }
-        }
-    }
-
-    Err(
-        "ABI not found for contract. Import it via the ABI cache or deploy the contract first."
-            .to_string(),
-    )
-}
-
 /// Encode string params for `method_name` into packed calldata bytes by
 /// delegating to the SDK's `ContractAbi::encode_args()`.
 ///
@@ -1501,7 +1294,9 @@ pub async fn encode_contract_calldata(
     params: Vec<ParamInput>,
 ) -> Result<EncodeResult, String> {
     // Resolve the ABI for this contract
-    let abi = load_contract_abi_for_encoding(&state, &contract_address).await?;
+    let abi = find_contract_abi(&state, &contract_address).await?.ok_or(
+        "ABI not found for contract. Import it via the ABI cache or deploy the contract first.",
+    )?;
 
     let (encoded_bytes, param_results) = encode_calldata_with_abi(&abi, &method_name, &params)?;
 

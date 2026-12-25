@@ -106,10 +106,6 @@ export interface ContractInfo {
   fruitType?: string;
 }
 
-export interface ContractStorageResult {
-  value?: string;
-}
-
 export interface GasEstimate {
   gasEstimate: number;
   feeEstimate: string;

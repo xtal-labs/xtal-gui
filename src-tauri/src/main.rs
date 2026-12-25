@@ -916,7 +916,6 @@ fn run_normal_mode(node_config: NodeConfig, gui_config: GuiConfig, context: taur
             commands::withdraw_to_utxo,
             commands::max_cage_withdrawable,
             commands::get_contract_info,
-            commands::get_contract_storage_value,
             commands::estimate_contract_gas,
             commands::get_cage_config,
             commands::estimate_cage_withdrawal_fee,
