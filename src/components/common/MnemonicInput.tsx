@@ -1,5 +1,8 @@
 import { useState, useCallback, useRef } from 'react';
-import { Loader2 } from 'lucide-react';
+import { AlertCircle, Loader2 } from 'lucide-react';
+
+import { Button } from '@/components/ui/button';
+import { isPhraseLength, PHRASE_LENGTHS, splitPhrase, type PhraseLength } from '@/lib/recoveryPhrase';
 
 interface MnemonicInputProps {
   onSubmit: (words: string[], walletName: string) => void;
@@ -20,6 +23,7 @@ export function MnemonicInput({
   processingLabel = 'Importing Wallet...',
 }: MnemonicInputProps) {
   const [words, setWords] = useState<string[]>(Array(12).fill(''));
+  const [pasteError, setPasteError] = useState<string | null>(null);
   const [walletName, setWalletName] = useState(defaultWalletName);
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
@@ -35,39 +39,36 @@ export function MnemonicInput({
     });
   }, []);
 
-  const handlePaste = useCallback(
-    (e: React.ClipboardEvent<HTMLInputElement>, _index: number) => {
-      const pasted = e.clipboardData.getData('text').trim();
-      const pastedWords = pasted.split(/[\s,]+/).filter(Boolean);
+  const setLength = useCallback((length: PhraseLength) => {
+    setWords((prev) => Array.from({ length }, (_, i) => prev[i] ?? ''));
+    setPasteError(null);
+  }, []);
 
-      if (pastedWords.length >= 2) {
-        e.preventDefault();
-        setWords((prev) => {
-          const next = [...prev];
-          for (let i = 0; i < 12; i++) {
-            if (i < pastedWords.length) {
-              next[i] = pastedWords[i].toLowerCase();
-            }
-          }
-          return next;
-        });
-        // Focus the wallet name field after pasting all words
-        const nameInput = document.getElementById('import-wallet-name');
-        if (nameInput) nameInput.focus();
-      }
-    },
-    []
-  );
+  const handlePaste = useCallback((e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pastedWords = splitPhrase(e.clipboardData.getData('text'));
+    if (pastedWords.length < 2) return;
+
+    e.preventDefault();
+    // Part of a phrase can be a valid phrase for a different wallet, so a
+    // paste is taken whole or not at all.
+    if (!isPhraseLength(pastedWords.length)) {
+      setPasteError(`A recovery phrase has 12 or 24 words. You pasted ${pastedWords.length}.`);
+      return;
+    }
+    setPasteError(null);
+    setWords(pastedWords);
+    document.getElementById('import-wallet-name')?.focus();
+  }, []);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>, index: number) => {
-      if (e.key === 'Tab' && !e.shiftKey && index === 11) {
+      if (e.key === 'Tab' && !e.shiftKey && index === words.length - 1) {
         // Let default Tab move to wallet name
         return;
       }
       if (e.key === 'Enter' || (e.key === ' ' && words[index].trim().length > 0)) {
         e.preventDefault();
-        if (index < 11) {
+        if (index < words.length - 1) {
           inputRefs.current[index + 1]?.focus();
         } else {
           document.getElementById('import-wallet-name')?.focus();
@@ -96,6 +97,22 @@ export function MnemonicInput({
 
   return (
     <form onSubmit={handleSubmit}>
+      <div className="flex justify-center gap-2 mb-3" role="group" aria-label="Recovery phrase length">
+        {PHRASE_LENGTHS.map((length) => (
+          <Button
+            key={length}
+            type="button"
+            size="sm"
+            variant={words.length === length ? 'default' : 'outline'}
+            aria-pressed={words.length === length}
+            disabled={isProcessing}
+            onClick={() => setLength(length)}
+          >
+            {length} words
+          </Button>
+        ))}
+      </div>
+
       {/* Mnemonic grid */}
       <div className="chamfered-border-wrap mb-4 sm:mb-5 max-h-[560px]:mb-3">
         <div className="chamfered p-3 sm:p-4 max-h-[560px]:p-2 bg-card">
@@ -113,7 +130,7 @@ export function MnemonicInput({
                   type="text"
                   value={word}
                   onChange={(e) => setWord(index, e.target.value)}
-                  onPaste={(e) => handlePaste(e, index)}
+                  onPaste={handlePaste}
                   onKeyDown={(e) => handleKeyDown(e, index)}
                   autoFocus={autoFocus && index === 0}
                   autoComplete="off"
@@ -139,8 +156,14 @@ export function MnemonicInput({
 
           {/* Paste hint */}
           <p className="mt-3 max-h-[560px]:mt-2 text-center text-xs text-foreground-muted">
-            Tip: Paste your full 12-word phrase into any field to auto-fill all words
+            Tip: Paste your full phrase into any field to auto-fill all words
           </p>
+          {pasteError && (
+            <p role="alert" className="mt-2 flex items-center justify-center gap-1 text-xs text-destructive">
+              <AlertCircle className="h-3 w-3" />
+              {pasteError}
+            </p>
+          )}
         </div>
       </div>
 

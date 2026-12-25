@@ -12,7 +12,8 @@ import { useUiStore, useWalletStore } from "@/stores";
 import type { WalletUtxo } from "@/types/contract";
 import type { DepositOperation, DepositQuote, DepositRequest, DepositStatus } from "@/types/deposit";
 
-interface DepositModalProps { isOpen: boolean; onClose: () => void }
+type DepositMode = DepositRequest["mode"];
+interface DepositModalProps { isOpen: boolean; onClose: () => void; initialMode?: DepositMode }
 interface VmAddress { address: string; label?: string }
 const statusText: Record<DepositStatus, string> = {
   preparing: "Preparing funds", waiting_confirmation: "Waiting for preparation confirmation",
@@ -22,10 +23,10 @@ const statusText: Record<DepositStatus, string> = {
 };
 const finished = (op: DepositOperation) => op.status === "confirmed" || op.status === "cancelled";
 
-export function DepositModal({ isOpen, onClose }: DepositModalProps) {
+export function DepositModal({ isOpen, onClose, initialMode = "amount" }: DepositModalProps) {
   const { addToast } = useUiStore();
   const { triggerRefresh, walletName } = useWalletStore();
-  const [mode, setMode] = useState<"amount" | "utxo">("amount");
+  const [mode, setMode] = useState<DepositMode>(initialMode);
   const [amount, setAmount] = useState("");
   const [destination, setDestination] = useState("");
   const [addresses, setAddresses] = useState<VmAddress[]>([]);

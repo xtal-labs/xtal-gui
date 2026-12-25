@@ -22,7 +22,7 @@ import { SendFromRow } from "@/components/common/SendFromRow";
 import { cn } from "@/lib/utils";
 import { tauriCommand } from "@/hooks/useTauriCommand";
 import { useUiStore, useGatewayStore, useWalletStore } from "@/stores";
-import type { DeployResult } from "@/types/contract";
+import type { DeployResult, GasEstimate } from "@/types/contract";
 import { getFruitColor } from "@/lib/fruitColors";
 
 interface DeployContractModalProps {
@@ -33,15 +33,6 @@ interface DeployContractModalProps {
 type DeployStep = "upload" | "confirm" | "deploying" | "success" | "error";
 
 const FRUIT_TYPES = ["Apple", "Orange", "Pear", "Grape", "Peach", "Pineapple", "Strawberry", "Kiwi", "Watermelon"];
-
-// Contract deployment pays 50 fuel/byte to compile the wasm module plus 8
-// fuel/byte to persist it as storage (FUEL_DEPLOY_COMPILE_PER_BYTE +
-// FUEL_STORAGE_WRITE_PER_BYTE in the xtal VM), on top of intrinsic tx cost
-// and constructor execution. The Rust deploy builder also rejects gas below
-// 1,000,000, so scale the suggested floor with the upload size from there.
-const MIN_DEPLOY_GAS_LIMIT = 1_000_000;
-const DEPLOY_FUEL_PER_BYTE = 58;
-const DEPLOY_GAS_BUFFER = 300_000;
 
 export function DeployContractModal({ isOpen, onClose }: DeployContractModalProps) {
   const { addToast } = useUiStore();
@@ -66,16 +57,26 @@ export function DeployContractModal({ isOpen, onClose }: DeployContractModalProp
   const wasmInputRef = useRef<HTMLInputElement>(null);
   const abiInputRef = useRef<HTMLInputElement>(null);
 
-  const wasmByteLength = wasmHex.length / 2;
-  const suggestedDeployGasLimit = Math.max(
-    MIN_DEPLOY_GAS_LIMIT,
-    gasConfig?.defaultGasLimit ?? 21_000,
-    Math.ceil(wasmByteLength * DEPLOY_FUEL_PER_BYTE) + DEPLOY_GAS_BUFFER
-  );
-  const minDeployGasLimit = Math.min(
-    suggestedDeployGasLimit,
-    gasConfig?.maxGasLimit ?? suggestedDeployGasLimit
-  );
+  // The node prices the deployment; anything lower could run out of gas.
+  const [deployGas, setDeployGas] = useState<number | null>(null);
+  const isGasTooLow = deployGas !== null && !!gasLimit && parseInt(gasLimit) < deployGas;
+
+  useEffect(() => {
+    setDeployGas(null);
+    if (!wasmHex) return;
+    let cancelled = false;
+    setError(null);
+    tauriCommand<GasEstimate>("estimate_deploy_gas", { wasmHex })
+      .then((estimate) => {
+        if (!cancelled) setDeployGas(Number(estimate.gasEstimate));
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [wasmHex]);
 
   useEffect(() => {
     tauriCommand<GasConfig>("get_gas_config").then(setGasConfig).catch(() => {});
@@ -124,16 +125,13 @@ export function DeployContractModal({ isOpen, onClose }: DeployContractModalProp
   };
 
   const handleDeploy = async () => {
-    if (!password) {
-      setError("Please enter your password");
-      return;
-    }
+    if (!password || deployGas === null) return;
 
     setStep("deploying");
     setError(null);
 
     try {
-      const effectiveGasLimit = Math.max(parseInt(gasLimit) || minDeployGasLimit, minDeployGasLimit);
+      const effectiveGasLimit = parseInt(gasLimit) || deployGas;
       const effectiveGasPrice = parseInt(gasPrice) || gasConfig?.defaultGasPrice || 1;
 
       const result = await tauriCommand<DeployResult>("deploy_contract", {
@@ -311,21 +309,28 @@ export function DeployContractModal({ isOpen, onClose }: DeployContractModalProp
               </div>
 
               {/* Gas settings */}
-              {gasConfig && (
+              {gasConfig && deployGas !== null && (
                 <GasSettings
                   gasLimit={gasLimit}
                   gasPrice={gasPrice}
                   onGasLimitChange={setGasLimit}
                   onGasPriceChange={setGasPrice}
                   config={gasConfig}
-                  minGasLimit={minDeployGasLimit}
+                  minGasLimit={deployGas}
                 />
+              )}
+
+              {error && (
+                <div className="flex items-center gap-2 text-destructive text-sm">
+                  <AlertCircle className="h-4 w-4" />
+                  {error}
+                </div>
               )}
 
               <Button
                 variant="default"
                 className="w-full"
-                disabled={!wasmHex}
+                disabled={deployGas === null || isGasTooLow}
                 onClick={() => setStep("confirm")}
               >
                 Continue

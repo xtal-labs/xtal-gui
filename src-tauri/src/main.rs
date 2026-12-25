@@ -906,7 +906,7 @@ fn run_normal_mode(node_config: NodeConfig, gui_config: GuiConfig, context: taur
             commands::deploy_contract,
             commands::call_contract,
             commands::query_contract,
-            commands::deposit_utxo,
+            commands::estimate_deploy_gas,
             commands::estimate_deposit,
             commands::start_deposit,
             commands::list_deposit_operations,

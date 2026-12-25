@@ -774,7 +774,7 @@ pub async fn create_validator_wallet(
 
 /// Import a validator wallet from a mnemonic phrase
 ///
-/// This creates a validator-type wallet from a 12-word recovery phrase
+/// This creates a validator-type wallet from a recovery phrase
 /// and returns the wallet details including the validator address.
 #[tauri::command]
 pub async fn import_validator_wallet(

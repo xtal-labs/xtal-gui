@@ -27,6 +27,8 @@ export interface GasSettingsProps {
    * `config.minCallGas` since the builder rejects calls below that.
    */
   minGasLimit?: number;
+  /** An empty gas limit means the caller estimates one before sending. */
+  automaticLimit?: boolean;
   defaultOpen?: boolean;
   className?: string;
 }
@@ -38,6 +40,7 @@ export function GasSettings({
   onGasPriceChange,
   config,
   minGasLimit,
+  automaticLimit = false,
   defaultOpen = false,
   className,
 }: GasSettingsProps) {
@@ -107,7 +110,11 @@ export function GasSettings({
           GAS SETTINGS
         </span>
         <span className="text-xs font-mono text-foreground-muted">
-          Max fee: <AmountDisplay amount={maxFee} size="sm" showSymbol />
+          {automaticLimit && !gasLimit ? (
+            "Automatic"
+          ) : (
+            <>Max fee: <AmountDisplay amount={maxFee} size="sm" showSymbol /></>
+          )}
         </span>
       </button>
 
@@ -119,7 +126,7 @@ export function GasSettings({
             </label>
             <Input
               type="number"
-              placeholder={minLimit.toLocaleString()}
+              placeholder={automaticLimit ? "Automatic" : minLimit.toLocaleString()}
               value={gasLimit}
               onChange={(e) => onGasLimitChange(e.target.value)}
               className="font-mono text-sm"

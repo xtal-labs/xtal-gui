@@ -6,7 +6,7 @@ import { AmountDisplay } from "@/components/common/AmountDisplay";
 import { cn } from "@/lib/utils";
 import { useGatewayStore, useWalletStore } from "@/stores";
 import { MethodForm } from "./MethodForm";
-import { UtxoDepositForm } from "./UtxoDepositForm";
+import { DepositPanel } from "./DepositPanel";
 import { ContractDashboard } from "./ContractDashboard";
 import type { AbiMethod, Mutability } from "@/types/contract";
 
@@ -120,12 +120,10 @@ export function ContractInteraction() {
           {activeMethod ? (
             <div className="chamfered crystalline p-5 overflow-hidden">
               {activeMethod.name === "consume_utxo" && activeMethod.encoding === "raw" ? (
-                <UtxoDepositForm
-                  method={activeMethod}
-                  contractAddress={selectedAddress}
-                />
+                <DepositPanel method={activeMethod} />
               ) : (
                 <MethodForm
+                  key={activeMethod.name}
                   method={activeMethod}
                   contractAddress={selectedAddress}
                 />

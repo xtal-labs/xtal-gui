@@ -11,22 +11,12 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use ed25519_dalek::Signer;
-
-use xtal::address_format::format_utxo_address;
-use xtal::blockchain::processing::utxo_verifier::consume_utxo_digest;
-use xtal::crypto::hash_public_key;
+use xtal::blockchain::sponsorship;
 use xtal::fruit::core::FruitType;
-use xtal::fruit::StemProvider;
-use xtal::gas::TX_BASE_GAS;
-use xtal::mempool::TransactionSource;
-use xtal::script::extract_pkh_from_script;
-use xtal::transaction::builders::{
-    ContractCallTransactionBuilder, DEFAULT_SPONSORED_CALL_GAS, MIN_CALL_GAS,
-};
+use xtal::transaction::builders::{MIN_CALL_GAS, MIN_DEPLOY_GAS};
 use xtal::transaction::{CurrencyType, MAX_GAS_LIMIT, MIN_GAS_PRICE};
 use xtal::vm::abi::{content_cid_from_bytes, AbiValue, ContractAbi, ParamType, ABI_CID_KEY};
-use xtal::vm::cage_contract::{withdrawal_fee, CageConsumeUtxoCallData, CAGE_CONTRACT_ADDRESS};
+use xtal::vm::cage_contract::{withdrawal_fee, CAGE_CONTRACT_ADDRESS};
 
 use crate::commands::wallet::{
     format_sweep_failure, loaded_wallet, parse_vm_source, shorten_txid_like_tokens,
@@ -134,25 +124,12 @@ pub struct GasEstimate {
     pub fee_estimate: String,
 }
 
-/// Result of a UTXO deposit via CAGE contract
 #[derive(Debug, Clone, Serialize)]
 pub struct CageConfig {
     /// CAGE contract address as hex string (e.g., "0xd0223910cc28a8eae9b4f7324840b66b8b1ab969")
     pub address: String,
     /// Current withdrawal fee in basis points (e.g., 10 = 0.1%)
     pub withdraw_fee_bps: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DepositResult {
-    /// Transaction hash of the contract call (raw hex)
-    pub txid: String,
-    /// Max gas fee in shards
-    pub fee: String,
-    /// UTXO amount being deposited (shards)
-    pub amount: String,
-    /// Anchor stem hash used for the sighash (raw hex)
-    pub anchor_stem_hash: String,
 }
 
 /// Result of planning a VM → UTXO withdrawal across wallet accounts
@@ -222,21 +199,6 @@ pub(crate) fn decode_hex_address(addr: &str) -> Result<[u8; 20], String> {
     Ok(out)
 }
 
-fn encode_cage_consume_utxo_call_data(
-    declared_anchor_stem_hash: [u8; 32],
-    tx_id: [u8; 32],
-    output_index: u16,
-    script_sig: Vec<u8>,
-) -> Vec<u8> {
-    CageConsumeUtxoCallData {
-        declared_anchor_stem_hash,
-        tx_id,
-        output_index,
-        script_sig,
-    }
-    .encode()
-}
-
 // ===========================================================================
 // Wallet-Signing Commands
 // ===========================================================================
@@ -273,8 +235,8 @@ pub async fn deploy_contract(
     } = &request;
     let gas_limit = *gas_limit;
     let gas_price = gas_price.unwrap_or(MIN_GAS_PRICE);
-    if gas_limit < TX_BASE_GAS {
-        return Err(format!("Gas limit must be at least {}", TX_BASE_GAS));
+    if gas_limit < MIN_DEPLOY_GAS {
+        return Err(format!("Gas limit must be at least {}", MIN_DEPLOY_GAS));
     }
     if gas_limit > MAX_GAS_LIMIT {
         return Err(format!("Gas limit cannot exceed {}", MAX_GAS_LIMIT));
@@ -453,162 +415,6 @@ pub async fn call_contract(
     Ok(SendResult {
         txid: hex::encode(submission.txid),
         fee: submission.max_fee.into(),
-    })
-}
-
-/// Deposit a UTXO into the VM layer via the CAGE bridge contract.
-///
-/// Handles the full flow: stem hash anchoring, UTXO sighash computation,
-/// P2PKH script_sig construction, and contract call broadcast.
-#[tauri::command]
-pub async fn deposit_utxo(
-    state: State<'_, AppState>,
-    txid: String,
-    vout: u16,
-    password: String,
-) -> Result<DepositResult, String> {
-    // Decode txid (strip 0x if provided)
-    let txid_hex = txid.strip_prefix("0x").unwrap_or(&txid);
-    let txid_bytes: [u8; 32] = hex::decode(txid_hex)
-        .map_err(|_| "Invalid txid: must be 64 hex characters".to_string())?
-        .try_into()
-        .map_err(|_| "Invalid txid: must be exactly 32 bytes".to_string())?;
-
-    // CAGE deposits must anchor to the currently open stem segment. Using the
-    // latest historical stem can pick a stem from before the most recent leaf,
-    // which mempool policy correctly rejects as a closed segment anchor.
-    let chain = state.services.blockchain();
-    let anchor_stem_hash = chain
-        .stems_since_last_leaf()
-        .into_iter()
-        .next()
-        .map(|((stem_hash, _nonce), _timestamp)| stem_hash)
-        .ok_or(
-            "No active stem segment available for UTXO anchoring. Wait for a stem after the latest leaf."
-                .to_string(),
-        )?;
-
-    // Look up the UTXO
-    let storage = state.services.storage();
-    let utxo_entry = storage
-        .get_utxo(&txid_bytes, vout)
-        .map_err(|e| format!("Storage error: {}", e))?
-        .ok_or("UTXO not found — it may have already been spent")?;
-
-    // Only standard UTXOs can be deposited
-    if utxo_entry.is_coinbase || utxo_entry.is_withdrawal || utxo_entry.is_staking {
-        return Err("Only standard transaction UTXOs can be deposited via CAGE".to_string());
-    }
-
-    // Extract owner PKH from the UTXO's script_pubkey
-    let owner_pkh = extract_pkh_from_script(&utxo_entry.script_pubkey)
-        .ok_or("Cannot extract owner from UTXO script")?;
-    let owner_address = format_utxo_address(&owner_pkh);
-
-    // Unlock wallet
-    let wallet = state
-        .services
-        .wallet
-        .as_ref()
-        .ok_or("Wallet not available")?;
-    if !wallet.is_loaded() {
-        return Err("No wallet loaded".to_string());
-    }
-    wallet
-        .unlock_wallet(&password, Some(Duration::from_secs(30)))
-        .map_err(|e| format!("Invalid password: {}", e))?;
-
-    // Get UTXO signing key for this address
-    let utxo_signing_key = wallet
-        .with_wallet(|w| w.get_signing_key_for_address(&owner_address))
-        .map_err(|e| format!("UTXO does not belong to this wallet: {}", e))?;
-
-    // Compute anchor-stem-bound sighash and sign
-    let digest = consume_utxo_digest(&anchor_stem_hash, &txid_bytes, vout);
-    let signature = utxo_signing_key.sign(&digest);
-
-    // Build P2PKH script_sig: [sig_len(1)] [sig(64)] [pk_len(1)] [pk(32)]
-    let mut script_sig = Vec::with_capacity(98);
-    script_sig.push(64); // signature length
-    script_sig.extend_from_slice(&signature.to_bytes());
-    script_sig.push(32); // pubkey length
-    script_sig.extend_from_slice(&utxo_signing_key.verifying_key().to_bytes());
-
-    // CAGE `consume_utxo` uses raw args:
-    // [declared_anchor_stem_hash:32][tx_id:32][output_index:2][script_sig...]
-    let call_data =
-        encode_cage_consume_utxo_call_data(anchor_stem_hash, txid_bytes, vout, script_sig);
-
-    // Use the UTXO owner's key as the sender so the sponsored contract call,
-    // credited account, and later outbound VM spends all refer to the same PKH.
-    let sender_pkh = hash_public_key(&utxo_signing_key.verifying_key());
-
-    // Get nonce (no balance check needed — sponsored tx)
-    let state_accessor = state.services.state();
-    let nonce = state_accessor.get_nonce(&sender_pkh).unwrap_or(0);
-
-    // Derive the gas reservation from a dry-run simulation rather than
-    // reserving the flat sponsored default. Estimation never blocks the
-    // deposit: simulation trouble is logged and we fall through to the
-    // builder's own DEFAULT_SPONSORED_CALL_GAS.
-    let gas_estimate = match chain.estimate_sponsored_call_gas(
-        sender_pkh,
-        CAGE_CONTRACT_ADDRESS,
-        "consume_utxo",
-        &call_data,
-        Some(anchor_stem_hash),
-    ) {
-        Ok(estimate) => Some(estimate),
-        Err(e) => {
-            log::warn!("CAGE deposit gas estimation failed, using default: {}", e);
-            None
-        }
-    };
-
-    // Build, sign, and broadcast the sponsored contract call. `.sponsored()`
-    // declares `gas_price: Some(0)` with a real gas_limit (defaulting to
-    // DEFAULT_SPONSORED_CALL_GAS unless overridden by `with_gas_limit` above
-    // it) — the legacy `gas_limit == 0` signal is rejected at mempool
-    // admission and can no longer be produced here.
-    let mut builder = ContractCallTransactionBuilder::new()
-        .with_sender(utxo_signing_key)
-        .with_contract(CAGE_CONTRACT_ADDRESS)
-        .with_method("consume_utxo".to_string())
-        .with_args(call_data)
-        .with_nonce(nonce);
-    if let Some(estimate) = &gas_estimate {
-        builder = builder.with_gas_limit(estimate.gas_limit);
-    }
-    let tx = builder
-        .sponsored()
-        .build()
-        .map_err(|e| format!("Build failed: {}", e))?;
-    let tx_hash = tx.id().map_err(|e| format!("Hash failed: {}", e))?;
-
-    state
-        .services
-        .mempool()
-        .add_transaction(tx.clone(), TransactionSource::Local)
-        .map_err(|e| format!("Broadcast failed: {}", e))?;
-
-    log::info!(
-        "CAGE deposit submitted (sponsored): UTXO {}:{} amount={} anchor={} gas_reservation={} (simulated={:?})",
-        txid_hex,
-        vout,
-        utxo_entry.amount,
-        hex::encode(anchor_stem_hash),
-        gas_estimate
-            .as_ref()
-            .map(|e| e.gas_limit)
-            .unwrap_or(DEFAULT_SPONSORED_CALL_GAS),
-        gas_estimate.as_ref().and_then(|e| e.simulated_gas_used)
-    );
-
-    Ok(DepositResult {
-        txid: hex::encode(tx_hash),
-        fee: "0".to_string(), // sponsored — no fee
-        amount: utxo_entry.amount.to_string(),
-        anchor_stem_hash: hex::encode(anchor_stem_hash),
     })
 }
 
@@ -835,30 +641,6 @@ mod tests {
         assert!(parse_xtal_to_shards("1.0000000001").is_err());
         assert!(parse_xtal_to_shards("99999999999999999999").is_err());
     }
-
-    #[test]
-    fn cage_consume_utxo_call_data_round_trips_through_shared_decoder() {
-        let declared_anchor = [0x11; 32];
-        let tx_id = [0x22; 32];
-        let output_index = 0x3344;
-        let script_sig = vec![64, 0xaa, 32, 0xbb, 0xcc];
-
-        let encoded = encode_cage_consume_utxo_call_data(
-            declared_anchor,
-            tx_id,
-            output_index,
-            script_sig.clone(),
-        );
-        let decoded = CageConsumeUtxoCallData::decode(&encoded).unwrap();
-
-        assert_eq!(decoded.declared_anchor_stem_hash, declared_anchor);
-        assert_eq!(decoded.tx_id, tx_id);
-        assert_eq!(decoded.output_index, output_index);
-        assert_eq!(decoded.script_sig, script_sig);
-        assert_eq!(&encoded[..32], &declared_anchor);
-        assert_eq!(&encoded[32..64], &tx_id);
-        assert_eq!(&encoded[64..66], &output_index.to_le_bytes());
-    }
 }
 
 // ===========================================================================
@@ -1019,6 +801,17 @@ pub async fn estimate_contract_gas(
     Ok(GasEstimate {
         gas_estimate: estimate.gas_limit.to_string(),
         fee_estimate: fee_estimate.to_string(),
+    })
+}
+
+/// Estimate gas for deploying `wasm_hex`.
+#[tauri::command]
+pub async fn estimate_deploy_gas(wasm_hex: String) -> Result<GasEstimate, String> {
+    let wasm = hex::decode(wasm_hex).map_err(|_| "Invalid WASM hex".to_string())?;
+    let gas = sponsorship::estimate_deploy_gas(&wasm, &[]);
+    Ok(GasEstimate {
+        gas_estimate: gas.to_string(),
+        fee_estimate: gas.saturating_mul(MIN_GAS_PRICE).to_string(),
     })
 }
 

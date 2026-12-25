@@ -17,10 +17,17 @@ import { GasSettings, type GasConfig } from "@/components/common/GasSettings";
 import { SendFromRow } from "@/components/common/SendFromRow";
 import { ParamInput } from "./ParamInput";
 import { ResultDisplay } from "./ResultDisplay";
-import { cn, getXtalInputError, isValidXtalInput, parseXtalToShards } from "@/lib/utils";
+import {
+  cn,
+  formatXtalExact,
+  getXtalInputError,
+  isValidXtalInput,
+  parseXtalToShards,
+  type ShardAmount,
+} from "@/lib/utils";
 import { tauriCommand } from "@/hooks/useTauriCommand";
 import { useUiStore, useGatewayStore, useWalletStore } from "@/stores";
-import type { AbiMethod, QueryResult } from "@/types/contract";
+import type { AbiMethod, GasEstimate, QueryResult } from "@/types/contract";
 
 interface MethodFormProps {
   method: AbiMethod;
@@ -34,6 +41,14 @@ interface SendResult {
   fee: number;
 }
 
+/** What the confirm step shows and the call then sends. */
+interface CallReview {
+  data: string;
+  gasLimit: number;
+  gasPrice: number;
+  maxFee: ShardAmount;
+}
+
 export function MethodForm({ method, contractAddress }: MethodFormProps) {
   const { addToast } = useUiStore();
   const { queryResult, setQueryResult } = useGatewayStore();
@@ -44,6 +59,8 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
   const [isQuerying, setIsQuerying] = useState(false);
   const [callStep, setCallStep] = useState<CallStep>("form");
   const [callError, setCallError] = useState<string | null>(null);
+  const [review, setReview] = useState<CallReview | null>(null);
+  const [isPreparing, setIsPreparing] = useState(false);
   const [txResult, setTxResult] = useState<SendResult | null>(null);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -65,17 +82,10 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
   const payableValueXtal =
     method.mutability === "payable" && valueAmount ? valueAmount.trim() : undefined;
 
-  // Reset form state when method changes
+  // The form remounts for each method; only the shared query result outlives it.
   useEffect(() => {
-    setParamValues({});
-    setValueAmount("");
     setQueryResult(null);
-    setCallStep("form");
-    setCallError(null);
-    setTxResult(null);
-    setPassword("");
-    setShowPassword(false);
-  }, [method.name, setQueryResult]);
+  }, [setQueryResult]);
 
   const setParam = (name: string, value: string) => {
     setParamValues((prev) => ({ ...prev, [name]: value }));
@@ -147,39 +157,57 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
     }
   };
 
-  const handleCall = async () => {
-    if (!password) {
-      setCallError("Please enter your password");
-      return;
-    }
+  const handleReview = async () => {
     if (method.mutability === "payable" && valueAmount && valueAmountShards === null) {
       setCallError(valueAmountError || "Please enter a valid XTAL amount");
       return;
     }
 
+    setIsPreparing(true);
+    setCallError(null);
+
+    try {
+      const data = await encodeCallData();
+      let limit = parseInt(gasLimit);
+      if (!limit) {
+        const estimate = await tauriCommand<GasEstimate>("estimate_contract_gas", {
+          contractAddress,
+          method: method.name,
+          data,
+          caller: selectedVmAccount ?? undefined,
+        });
+        limit = Number(estimate.gasEstimate);
+      }
+      const price = parseInt(gasPrice) || gasConfig?.defaultGasPrice || 1;
+      const maxFee = await tauriCommand<ShardAmount>("quote_max_gas_fee", {
+        gasLimit: limit,
+        gasPrice: price,
+      });
+
+      setReview({ data, gasLimit: limit, gasPrice: price, maxFee });
+      setCallStep("confirm");
+    } catch (err) {
+      setCallError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsPreparing(false);
+    }
+  };
+
+  const handleCall = async () => {
+    if (!review || !password) return;
+
     setCallStep("sending");
     setCallError(null);
 
     try {
-      let data: string | undefined;
-
-      if (method.params.length > 0) {
-        data = await encodeCallData();
-      } else {
-        data = "";
-      }
-
-      const effectiveGasLimit = parseInt(gasLimit) || gasConfig?.defaultGasLimit || 100_000;
-      const effectiveGasPrice = parseInt(gasPrice) || gasConfig?.defaultGasPrice || 1;
-
       const result = await tauriCommand<SendResult>("call_contract", {
         request: {
           contractAddress,
           method: method.name,
-          data,
+          data: review.data,
           value: payableValueXtal,
-          gasLimit: effectiveGasLimit,
-          gasPrice: effectiveGasPrice,
+          gasLimit: review.gasLimit,
+          gasPrice: review.gasPrice,
           sender: selectedVmAccount,
           password,
         },
@@ -207,7 +235,8 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
   const hasInputValues = method.params.length === 0 || Object.values(paramValues).some((v) => v.length > 0);
   const hasValidPayableValue = method.mutability !== "payable" || !valueAmount || !valueAmountError;
   const canQuery = hasInputValues && hasValidPayableValue;
-  const canCall = walletLoaded && canQuery;
+  const isGasTooLow = !!gasConfig && !!gasLimit && parseInt(gasLimit) < gasConfig.minCallGas;
+  const canCall = walletLoaded && canQuery && !isGasTooLow;
 
   return (
     <div className="space-y-4">
@@ -298,7 +327,16 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
               onGasLimitChange={setGasLimit}
               onGasPriceChange={setGasPrice}
               config={gasConfig}
+              minGasLimit={gasConfig.minCallGas}
+              automaticLimit
             />
+          )}
+
+          {callError && (
+            <div className="flex items-center gap-2 text-destructive text-sm">
+              <AlertCircle className="h-4 w-4" />
+              {callError}
+            </div>
           )}
 
           {/* Action buttons */}
@@ -317,8 +355,9 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
               <Button
                 variant="default"
                 className="flex-1"
-                disabled={!canCall}
-                onClick={() => setCallStep("confirm")}
+                disabled={!canCall || isPreparing}
+                isLoading={isPreparing}
+                onClick={handleReview}
               >
                 <Send className="h-4 w-4" />
                 Call
@@ -340,7 +379,7 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
       )}
 
       {/* Confirm step */}
-      {callStep === "confirm" && (
+      {callStep === "confirm" && review && (
         <>
           <SendFromRow
             address={selectedVmAccount}
@@ -374,6 +413,16 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
                 </div>
               </>
             )}
+            <div className="h-px bg-border" />
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground-muted font-heading">GAS LIMIT</span>
+              <span className="text-sm font-mono">{review.gasLimit.toLocaleString()}</span>
+            </div>
+            <div className="h-px bg-border" />
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground-muted font-heading">MAX FEE</span>
+              <span className="text-sm font-mono">{formatXtalExact(review.maxFee)} XTAL</span>
+            </div>
           </div>
 
           {/* Password */}
@@ -478,7 +527,7 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
             <p className="text-sm text-foreground-muted">{callError}</p>
           </div>
           <div className="flex gap-3">
-            <Button variant="outline" className="flex-1" onClick={() => setCallStep("form")}>
+            <Button variant="outline" className="flex-1" onClick={() => { setCallError(null); setCallStep("form"); }}>
               Cancel
             </Button>
             <Button variant="default" className="flex-1" onClick={() => setCallStep("confirm")}>

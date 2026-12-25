@@ -26,7 +26,7 @@ const WALLET_OPTIONS: {
     id: 'import',
     icon: Download,
     title: 'Import Existing Wallet',
-    description: 'Restore a wallet using your 12-word recovery phrase',
+    description: 'Restore a wallet using your recovery phrase',
   },
   {
     id: 'skip',

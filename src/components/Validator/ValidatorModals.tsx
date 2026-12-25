@@ -327,7 +327,7 @@ function ImportValidatorModal({
           </div>
           <CardDescription>
             {step === "mnemonic"
-              ? "Enter your 12-word recovery phrase to import a validator wallet"
+              ? "Enter your recovery phrase to import a validator wallet"
               : "Set a password to encrypt your validator wallet"}
           </CardDescription>
         </CardHeader>

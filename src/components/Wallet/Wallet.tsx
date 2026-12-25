@@ -1694,7 +1694,7 @@ export default function Wallet() {
               {importMode === "mnemonic" && (
                 <CardDescription>
                   {importStep === "mnemonic"
-                    ? "Enter your 12-word recovery phrase to import a wallet"
+                    ? "Enter your recovery phrase to import a wallet"
                     : `Set a password for "${importWalletName}"`
                   }
                 </CardDescription>

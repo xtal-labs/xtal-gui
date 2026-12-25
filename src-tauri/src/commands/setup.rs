@@ -166,7 +166,7 @@ pub async fn create_setup_wallet(
 
 /// Import wallet from mnemonic during setup
 ///
-/// Creates a wallet from a 12-word recovery phrase. The wallet is encrypted
+/// Creates a wallet from a recovery phrase. The wallet is encrypted
 /// with an empty password initially — the user is prompted to add a password
 /// in the next wizard step via `change_wallet_password`.
 #[tauri::command]

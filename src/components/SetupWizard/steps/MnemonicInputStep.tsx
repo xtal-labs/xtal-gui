@@ -16,7 +16,7 @@ export function MnemonicInputStep({ onSubmit, isProcessing }: MnemonicInputStepP
         </div>
         <h2 className="text-2xl font-light mb-2">Restore Your Wallet</h2>
         <p className="text-muted-foreground">
-          Enter your 12-word recovery phrase to restore an existing wallet
+          Enter your recovery phrase to restore an existing wallet
         </p>
       </div>
 

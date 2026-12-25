@@ -107,7 +107,7 @@ export interface ContractInfo {
 }
 
 export interface GasEstimate {
-  gasEstimate: number;
+  gasEstimate: string;
   feeEstimate: string;
 }
 
@@ -123,13 +123,6 @@ export interface WalletUtxo {
   confirmations: number;
   isEligible: boolean;
   ineligibleReason?: string;
-}
-
-export interface DepositUtxoResult {
-  txid: string;
-  fee: string;
-  amount: string;
-  anchorStemHash: string;
 }
 
 export interface CageConfig {

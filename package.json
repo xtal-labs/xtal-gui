@@ -10,6 +10,7 @@
     "check:mac-intel": "node --test tests/intel-mac.test.mjs",
     "test:mining": "esbuild tests/mining.test.ts --bundle --platform=node --outfile=node_modules/.cache/mining.test.cjs && node node_modules/.cache/mining.test.cjs",
     "test:maturity": "esbuild tests/maturity.test.ts --bundle --platform=node --outfile=node_modules/.cache/maturity.test.cjs && node node_modules/.cache/maturity.test.cjs",
+    "test:phrase": "esbuild tests/recoveryPhrase.test.ts --bundle --platform=node --outfile=node_modules/.cache/recoveryPhrase.test.cjs && node node_modules/.cache/recoveryPhrase.test.cjs",
     "test:address": "esbuild tests/address.test.ts --bundle --platform=node --outfile=node_modules/.cache/address.test.cjs && node node_modules/.cache/address.test.cjs",
     "test:wallet": "esbuild tests/walletSession.test.ts --bundle --platform=node --outfile=node_modules/.cache/walletSession.test.cjs && node node_modules/.cache/walletSession.test.cjs",
     "preview": "vite preview",
