@@ -14,7 +14,7 @@ use tauri::State;
 use xtal::crypto::hash_public_key;
 use xtal::transaction::Transaction;
 
-use crate::commands::tx_detail_utils::{extract_inputs, extract_outputs};
+use crate::commands::tx_detail_utils::{extract_transaction_details, known_coins};
 use crate::commands::wallet::{
     annotate_transaction_io_ownership, get_wallet_addresses, TransactionInput, TransactionOutput,
 };
@@ -305,59 +305,13 @@ pub async fn get_mempool_transaction_detail(
     };
 
     match tx.as_ref() {
-        Transaction::Standard(std_tx) => {
-            let blockchain = state.services.blockchain();
-            let inputs = extract_inputs(&std_tx.inputs, blockchain).unwrap_or_default();
-            let outputs = extract_outputs(&std_tx.outputs, "p2pkh");
-            let total_input = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .fold(0u64, u64::saturating_add);
-            let total_output = outputs
-                .iter()
-                .map(|o| o.amount.get())
-                .fold(0u64, u64::saturating_add);
-            detail.inputs = Some(inputs);
-            detail.outputs = Some(outputs);
-            detail.total_input = Some(Shards::from(total_input));
-            detail.total_output = Some(Shards::from(total_output));
-        }
-        Transaction::Stake(stake_tx) => {
-            let blockchain = state.services.blockchain();
-            let inputs = extract_inputs(&stake_tx.inputs, blockchain).unwrap_or_default();
-            let outputs = extract_outputs(&stake_tx.outputs, "stake");
-            let total_input = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .fold(0u64, u64::saturating_add);
-            let total_output = outputs
-                .iter()
-                .map(|o| o.amount.get())
-                .fold(0u64, u64::saturating_add);
-            detail.inputs = Some(inputs);
-            detail.outputs = Some(outputs);
-            detail.total_input = Some(Shards::from(total_input));
-            detail.total_output = Some(Shards::from(total_output));
-        }
-        Transaction::Unstake(unstake_tx) => {
-            let blockchain = state.services.blockchain();
-            let inputs = extract_inputs(&unstake_tx.inputs, blockchain).unwrap_or_default();
-            let outputs = extract_outputs(&unstake_tx.outputs, "unstake");
-            let total_input = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .fold(0u64, u64::saturating_add);
-            let total_output = outputs
-                .iter()
-                .map(|o| o.amount.get())
-                .fold(0u64, u64::saturating_add);
-            detail.inputs = Some(inputs);
-            detail.outputs = Some(outputs);
-            detail.total_input = Some(Shards::from(total_input));
-            detail.total_output = Some(Shards::from(total_output));
+        Transaction::Standard(_) | Transaction::Stake(_) | Transaction::Unstake(_) => {
+            let coins = known_coins(&state.services, &tx, None, None);
+            let moved = extract_transaction_details(&tx, &coins, None);
+            detail.inputs = Some(moved.inputs);
+            detail.outputs = Some(moved.outputs);
+            detail.total_input = moved.total_input.map(Shards::from);
+            detail.total_output = Some(Shards::from(moved.total_output));
         }
         Transaction::ContractCall(cc_tx) => {
             let pkh = hash_public_key(&cc_tx.caller);

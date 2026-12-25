@@ -25,15 +25,13 @@ use xtal::interfaces::ChainDataProvider;
 use xtal::node::health::ChainHealth;
 use xtal::node::sync::SyncState;
 use xtal::storage::block_io::calculate_block_size;
-use xtal::transaction::receipt::TransactionReceipt;
 use xtal::transaction::BlockReceipts;
 use xtal::transaction::Transaction;
 
-use crate::commands::tx_detail_utils::extract_transaction_details;
+use crate::commands::tx_detail_utils::{extract_transaction_details, known_coins};
 use crate::commands::wallet::{
-    build_transaction_detail_response, find_transaction_in_block_or_fruits, leaf_confirmations,
-    resolve_transaction_context, transaction_leaf_height, TransactionDetail,
-    TransactionDetailParts, TransactionReceiptDetail,
+    build_transaction_detail_response, resolve_transaction_context, transaction_context_in_block,
+    TransactionDetail, TransactionDetailParts, TransactionReceiptDetail,
 };
 use crate::state::AppState;
 
@@ -304,25 +302,6 @@ fn summarize_fruit_header(hash: &[u8; 32], header: &FruitHeaderWithSig) -> Fruit
         tx_count: None,
         timestamp: header.header.timestamp,
     }
-}
-
-fn lookup_live_stem_receipt(
-    blockchain: &Blockchain,
-    tx_hash: &[u8; 32],
-) -> Option<TransactionReceipt> {
-    for ((stem_hash, _nonce), _) in blockchain.get_stems_since_last_leaf() {
-        let Some(metadata) = blockchain.get_stem_metadata(&stem_hash) else {
-            continue;
-        };
-
-        for receipts in metadata.block_receipts.receipts_by_fruit.values() {
-            if let Some(receipt) = receipts.iter().find(|receipt| receipt.tx_hash == *tx_hash) {
-                return Some(receipt.clone());
-            }
-        }
-    }
-
-    None
 }
 
 fn parse_hash(hash: &str) -> Result<[u8; 32], String> {
@@ -703,92 +682,51 @@ pub async fn get_transaction_detail_explorer(
     let blockchain = state.services.blockchain();
     let txid_bytes = parse_hash(&txid)?;
     let txid_hex = hex::encode(txid_bytes);
-    let current_leaf_height = blockchain.get_current_leaf_height();
 
-    // Resolve the raw tx + block context.
-    //
-    // Fruits carry only VM transactions, which live in a stem's fruits (never the
-    // leaf/UTXO tx-index). When an explicit block is given (block explorer) we search
-    // it directly. Otherwise — e.g. a VM tx opened from the fruit detail panel, which
-    // only knows the txid — resolve it the same way the wallet does: by scanning active
-    // stems' fruits and the mempool via `resolve_transaction_context`.
-    let (tx, block_hash_hex, leaf_height_opt, timestamp, confirmations, is_pending) =
-        if let Some(hash) = block_hash {
-            let cleaned = hash.trim_start_matches("0x").to_string();
-            let block = match blockchain.get_block(&cleaned) {
-                Ok(Some(block)) => block,
-                Ok(None) => return Ok(None),
-                Err(e) => return Err(format!("Failed to get block: {}", e)),
-            };
-            let leaf_height = transaction_leaf_height(blockchain, &block, current_leaf_height);
-            let Some(tx) = find_transaction_in_block_or_fruits(blockchain, &block, &txid_bytes)
-            else {
-                return Ok(None);
-            };
-            let confirmations = leaf_confirmations(current_leaf_height, leaf_height);
-            (
-                tx,
-                Some(cleaned),
-                leaf_height,
-                block.header.timestamp,
-                confirmations,
-                false,
-            )
-        } else {
-            let mempool_tx = state
-                .services
-                .mempool()
-                .get_transaction_by_hash(&txid_bytes)
-                .map(|tx| tx.as_ref().clone());
-            let resolved = match resolve_transaction_context(
-                blockchain,
-                &txid_bytes,
-                current_leaf_height,
-                None,
-                None,
-                mempool_tx,
-                0,
-            ) {
-                Ok(resolved) => resolved,
-                Err(_) => return Ok(None),
-            };
-            (
-                resolved.tx,
-                resolved.block_hash,
-                resolved.block_height,
-                resolved.timestamp,
-                resolved.confirmations,
-                resolved.is_pending,
-            )
+    // The block explorer names the block, so look there. A transaction opened from the
+    // fruit panel comes with nothing but its hash.
+    let context = if let Some(hash) = block_hash {
+        let block = match blockchain.get_block(hash.trim_start_matches("0x")) {
+            Ok(Some(block)) => block,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(format!("Failed to get block: {}", e)),
         };
+        let current_leaf_height = blockchain.get_current_leaf_height();
+        transaction_context_in_block(blockchain, &block, &txid_bytes, current_leaf_height)
+    } else {
+        resolve_transaction_context(&state.services, &txid_bytes, None, None, 0).ok()
+    };
+    let Some(context) = context else {
+        return Ok(None);
+    };
 
     let stored_receipt = blockchain
         .get_receipt(&txid_bytes)
         .map_err(|e| format!("Failed to lookup receipt: {}", e))?;
-    let raw_receipt = stored_receipt
-        .as_ref()
-        .map(|stored| stored.receipt.clone())
-        .or_else(|| lookup_live_stem_receipt(blockchain, &txid_bytes));
-    let receipt = stored_receipt
-        .map(TransactionReceiptDetail::from)
-        .or_else(|| raw_receipt.clone().map(TransactionReceiptDetail::from));
+    let raw_receipt = stored_receipt.as_ref().map(|stored| &stored.receipt);
+    let receipt = stored_receipt.clone().map(TransactionReceiptDetail::from);
     let execution_status = receipt.as_ref().map(|detail| detail.status.clone());
 
-    let details =
-        extract_transaction_details(&tx, blockchain, is_pending, 0, None, raw_receipt.as_ref())?;
+    let coins = known_coins(
+        &state.services,
+        &context.tx,
+        context.block_hash.as_ref(),
+        None,
+    );
+    let details = extract_transaction_details(&context.tx, &coins, raw_receipt);
 
     Ok(Some(build_transaction_detail_response(
         TransactionDetailParts {
             txid: txid_hex,
-            tx: &tx,
+            tx: &context.tx,
             details,
-            confirmations,
-            timestamp,
-            block_hash: block_hash_hex,
-            block_height: leaf_height_opt,
+            confirmations: context.confirmations,
+            timestamp: context.timestamp,
+            block_hash: context.block_hash,
+            block_height: context.block_height,
             wallet_addresses: &HashSet::new(),
             execution_status,
-            raw_receipt: raw_receipt.as_ref(),
+            raw_receipt,
             receipt,
         },
     )))

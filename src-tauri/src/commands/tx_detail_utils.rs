@@ -1,299 +1,150 @@
 //! Shared transaction detail helpers for wallet + explorer commands.
 
-use xtal::shards::Shards;
+use std::collections::hash_map::Entry;
 
-use xtal::address_format::{format_script_address, format_utxo_address};
+use xtal::address_format::{format_script_address, format_utxo_address, parse_utxo_address_input};
+use xtal::blockchain::Blockchain;
 use xtal::config::CONTRACT_ADDRESS;
 use xtal::crypto::hash_public_key;
 use xtal::interfaces::ChainDataProvider;
+use xtal::node::services::Services;
 use xtal::script::{
     extract_p2sh_redeem_script, extract_pubkey_from_script_sig, p2sh_script_hash,
     p2sh_script_pubkey, parse_multisig_script, parse_stake_or_unstake_script, Script,
 };
+use xtal::storage::types::SpentCoins;
 use xtal::transaction::receipt::TransactionReceipt;
-use xtal::transaction::{Transaction, TxIn, TxOut, MIN_GAS_PRICE};
-use xtal::vm::cage_contract::CAGE_CONTRACT_ADDRESS;
+use xtal::transaction::{ContractCallTransaction, CurrencyType, Transaction, TxIn, TxOut};
+use xtal::wallet::database::models::InputDetail;
 
-use crate::commands::wallet::{TransactionInput, TransactionOutput};
-
-/// The gas a VM transaction reserves upfront: `gas_limit * gas_price`, or
-/// zero when execution is sponsored.
-///
-/// Checked rather than saturating — `None` reports "we cannot say", which
-/// callers render as unknown. A saturated product would be displayed as a
-/// `u64::MAX` fee, which is worse than admitting ignorance.
-pub fn vm_transaction_fee(tx: &Transaction) -> Option<u64> {
-    let sponsored = tx.requests_free_execution();
-
-    let (gas_limit, gas_price) = match tx {
-        Transaction::ContractCall(call_tx) => (call_tx.gas_limit, call_tx.gas_price),
-        Transaction::ContractDeploy(deploy_tx) => (deploy_tx.gas_limit, deploy_tx.gas_price),
-        Transaction::AccountTransfer(transfer_tx) => (transfer_tx.gas_limit, transfer_tx.gas_price),
-        _ => return None,
-    };
-
-    if sponsored {
-        return Some(0);
-    }
-
-    gas_limit.checked_mul(gas_price.unwrap_or(MIN_GAS_PRICE))
-}
+use crate::commands::wallet::{decode_cage_deposit_outpoint, TransactionInput, TransactionOutput};
 
 /// A transaction's type, value flow and fee, as read from its body.
 pub struct TransactionDetails {
     pub tx_type: String,
     pub inputs: Vec<TransactionInput>,
     pub outputs: Vec<TransactionOutput>,
-    pub total_input: u64,
+    /// `None` when one of the inputs has no known value.
+    pub total_input: Option<u64>,
     pub total_output: u64,
     pub fee: Option<u64>,
 }
 
-/// Extract details from a Transaction enum
+/// The coins a transaction spends, and the one a CAGE deposit brings in, as far as
+/// they are known. `leaf` is the leaf that holds the transaction.
+///
+/// The undo record of that leaf has them all. What it cannot answer is looked for in
+/// the transactions that created the coins, and then in `stored`, the wallet's own
+/// note of the inputs.
+pub fn known_coins(
+    services: &Services,
+    tx: &Transaction,
+    leaf: Option<&[u8; 32]>,
+    stored: Option<&str>,
+) -> SpentCoins {
+    let stored = stored
+        .and_then(InputDetail::deserialize_list)
+        .unwrap_or_default();
+    let mut coins = services
+        .storage()
+        .coins_spent_by(tx, leaf)
+        .unwrap_or_default();
+    let deposit = match tx {
+        Transaction::ContractCall(call) => decode_cage_deposit_outpoint(call),
+        _ => None,
+    };
+    let spent = tx.input_refs().map(|(txid, index)| (*txid, index));
+    for position in spent.chain(deposit) {
+        if let Entry::Vacant(unknown) = coins.entry(position) {
+            let coin = resolve_output(services.blockchain(), &position.0, position.1)
+                .or_else(|| stored_coin(&stored, &position));
+            if let Some(coin) = coin {
+                unknown.insert(coin);
+            }
+        }
+    }
+    coins
+}
+
+/// A coin as the wallet noted it. It noted 0 for one that it did not know.
+fn stored_coin(stored: &[InputDetail], (txid, index): &([u8; 32], u16)) -> Option<TxOut> {
+    let txid = hex::encode(txid);
+    let noted = stored
+        .iter()
+        .find(|input| input.txid == txid && input.index == *index && input.amount > 0)?;
+    let address = noted.address.as_deref();
+    Some(TxOut {
+        amount: noted.amount,
+        currency: CurrencyType::XTAL,
+        script_pubkey: address
+            .and_then(|address| parse_utxo_address_input(address).ok())
+            .map_or_else(Script::new, |address| address.script_pubkey()),
+    })
+}
+
+/// An output that is still unspent, or that the transaction index leads to.
+pub fn resolve_output(blockchain: &Blockchain, txid: &[u8; 32], index: u16) -> Option<TxOut> {
+    if let Ok(Some(coin)) = blockchain.get_utxo(txid, index) {
+        return Some(coin.into());
+    }
+    let source = blockchain.get_transaction(txid).ok().flatten()?;
+    source
+        .utxo_outputs()
+        .get(usize::from(index))
+        .map(|output| (*output).clone())
+}
+
+/// What a transaction's inputs are worth, or `None` if one of them is not known.
+fn input_total(inputs: &[TransactionInput]) -> Option<u64> {
+    inputs
+        .iter()
+        .try_fold(0u64, |total, input| total.checked_add(input.amount?.get()))
+}
+
+/// Describe a transaction. `coins` holds what it spends, and `receipt` says how it ran.
 pub fn extract_transaction_details(
     tx: &Transaction,
-    blockchain: &xtal::blockchain::Blockchain,
-    is_pending: bool,
-    pending_fee: u64,
-    stored_input_details: Option<String>,
-    raw_receipt: Option<&TransactionReceipt>,
-) -> Result<TransactionDetails, String> {
-    // Helper to get inputs - uses stored details if available, falls back to blockchain lookup
-    let get_inputs = |tx_inputs: &[TxIn]| -> Result<Vec<TransactionInput>, String> {
-        // Try to use stored input details first (self-contained wallet)
-        if let Some(ref details_json) = stored_input_details {
-            if let Ok(details) = serde_json::from_str::<
-                Vec<xtal::wallet::database::models::InputDetail>,
-            >(details_json)
-            {
-                // Only use stored details if all addresses are resolved;
-                // stale records may have None addresses from prior bugs
-                if details.iter().all(|d| d.address.is_some()) {
-                    return Ok(details
-                        .into_iter()
-                        .zip(tx_inputs.iter())
-                        .map(|(d, inp)| TransactionInput {
-                            txid: d.txid,
-                            output_index: d.index,
-                            address: d.address,
-                            amount: Some(d.amount.into()),
-                            is_mine: false,
-                            // Redeem details aren't persisted; decode them from the
-                            // live unlocking script so the P2SH badge survives the
-                            // stored fast-path too.
-                            redeem_script_type: decode_p2sh_input(&inp.script_sig)
-                                .map(|(_, label)| label),
-                        })
-                        .collect());
-                }
-            }
-        }
-        // Fall back to blockchain lookup
-        extract_inputs(tx_inputs, blockchain)
-    };
-
-    match tx {
-        Transaction::Standard(std_tx) => {
-            let inputs = get_inputs(&std_tx.inputs)?;
-            let outputs = extract_outputs(&std_tx.outputs, "p2pkh");
-            let total_input: u64 = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .sum();
-            let total_output: u64 = outputs.iter().map(|o| o.amount.get()).sum();
-            let fee = if is_pending {
-                Some(pending_fee)
-            } else if total_input > 0 {
-                Some(total_input.saturating_sub(total_output))
-            } else {
-                None
-            };
-            Ok(TransactionDetails {
-                tx_type: "standard".to_string(),
-                inputs,
-                outputs,
-                total_input,
-                total_output,
-                fee,
-            })
-        }
+    coins: &SpentCoins,
+    receipt: Option<&TransactionReceipt>,
+) -> TransactionDetails {
+    let (tx_type, inputs, outputs) = match tx {
+        Transaction::Standard(std_tx) => (
+            "standard",
+            extract_inputs(&std_tx.inputs, coins),
+            extract_outputs(&std_tx.outputs, "p2pkh"),
+        ),
+        Transaction::Stake(stake_tx) => (
+            "stake",
+            extract_inputs(&stake_tx.inputs, coins),
+            extract_outputs(&stake_tx.outputs, "stake"),
+        ),
+        Transaction::Unstake(unstake_tx) => (
+            "unstake",
+            extract_inputs(&unstake_tx.inputs, coins),
+            extract_outputs(&unstake_tx.outputs, "unstake"),
+        ),
         Transaction::Coinbase(cb_tx) => {
-            // Coinbase has no real inputs
-            let inputs = vec![];
-            let mut outputs = vec![TransactionOutput {
-                index: 0,
-                amount: cb_tx.output().amount.into(),
-                currency: "XTAL".to_string(),
-                address: extract_address_from_txout(cb_tx.output()),
-                script_type: "coinbase".to_string(),
-                is_mine: false,
-                sponsored_contract: None,
-            }];
-            // Add stem outputs if any
-            for (idx, out) in cb_tx.stem_outputs().iter().enumerate() {
-                outputs.push(TransactionOutput {
-                    index: (idx + 1) as u16,
-                    amount: out.amount.into(),
-                    currency: "XTAL".to_string(),
-                    address: extract_address_from_txout(out),
-                    script_type: "coinbase".to_string(),
-                    is_mine: false,
-                    sponsored_contract: None,
-                });
-            }
-            // Add fruit outputs (auto-staked validator rewards)
-            let fruit_start = 1 + cb_tx.stem_outputs().len();
-            for (idx, out) in cb_tx.fruit_outputs().iter().enumerate() {
-                outputs.push(TransactionOutput {
-                    index: (fruit_start + idx) as u16,
-                    amount: out.amount.into(),
-                    currency: "XTAL".to_string(),
-                    address: extract_address_from_txout(out),
-                    script_type: "stake".to_string(),
-                    is_mine: false,
-                    sponsored_contract: None,
-                });
-            }
-            let total_output: u64 = outputs.iter().map(|o| o.amount.get()).sum();
-            Ok(TransactionDetails {
-                tx_type: "coinbase".to_string(),
-                inputs,
-                outputs,
-                total_input: 0,
-                total_output,
-                fee: None,
-            })
+            let mined = std::iter::once(cb_tx.output())
+                .chain(cb_tx.stem_outputs())
+                .map(|out| (out, "coinbase"));
+            // Validator rewards are staked for them.
+            let staked = cb_tx.fruit_outputs().iter().map(|out| (out, "stake"));
+            let outputs = mined
+                .chain(staked)
+                .enumerate()
+                .map(|(index, (out, script_type))| plain_output(index as u16, out, script_type))
+                .collect();
+            ("coinbase", vec![], outputs)
         }
-        Transaction::Stake(stake_tx) => {
-            let inputs = get_inputs(&stake_tx.inputs)?;
-            let outputs = extract_outputs(&stake_tx.outputs, "stake");
-            let total_input: u64 = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .sum();
-            let total_output: u64 = outputs.iter().map(|o| o.amount.get()).sum();
-            let fee = if total_input > 0 {
-                Some(total_input.saturating_sub(total_output))
-            } else {
-                None
-            };
-            Ok(TransactionDetails {
-                tx_type: "stake".to_string(),
-                inputs,
-                outputs,
-                total_input,
-                total_output,
-                fee,
-            })
-        }
-        Transaction::Unstake(unstake_tx) => {
-            let inputs = get_inputs(&unstake_tx.inputs)?;
-            let outputs = extract_outputs(&unstake_tx.outputs, "unstake");
-            let total_input: u64 = inputs
-                .iter()
-                .filter_map(|i| i.amount)
-                .map(Shards::get)
-                .sum();
-            let total_output: u64 = outputs.iter().map(|o| o.amount.get()).sum();
-            let fee = if total_input > 0 {
-                Some(total_input.saturating_sub(total_output))
-            } else {
-                None
-            };
-            Ok(TransactionDetails {
-                tx_type: "unstake".to_string(),
-                inputs,
-                outputs,
-                total_input,
-                total_output,
-                fee,
-            })
-        }
-        Transaction::ContractCall(cc_tx) => {
-            // Check if this is a CAGE deposit (consume_utxo method)
-            let is_deposit =
-                cc_tx.contract_address == CAGE_CONTRACT_ADDRESS && cc_tx.method == "consume_utxo";
-
-            if is_deposit {
-                // Preferred path: read the consumed UTXO straight from the receipt.
-                // The receipt is consensus-bound and snapshots {amount, owner, currency}
-                // at execution time, so it stays correct even after leaf finalization
-                // deletes the underlying UTXO row from RocksDB.
-                if let Some((input, total)) = raw_receipt.and_then(vm_deposit_input_from_receipt) {
-                    let fee = vm_transaction_fee(tx);
-                    return Ok(TransactionDetails {
-                        tx_type: "vm_deposit".to_string(),
-                        inputs: vec![input],
-                        outputs: vec![],
-                        total_input: total,
-                        total_output: 0,
-                        fee,
-                    });
-                }
-
-                // Fallback path: pre-confirmation (no receipt yet) — parse the consumed
-                // UTXO out of the call data and resolve against the live UTXO set.
-                // Call data: [declared_anchor_stem_hash:32][tx_id:32][output_index:2][script_sig...]
-                if cc_tx.data.len() >= 66 {
-                    let consumed_txid: [u8; 32] = cc_tx.data[32..64].try_into().unwrap();
-                    let consumed_vout = u16::from_le_bytes([cc_tx.data[64], cc_tx.data[65]]);
-
-                    // Resolve the deposited UTXO even after it has been spent.
-                    let (amount, address) =
-                        resolve_referenced_utxo(blockchain, &consumed_txid, consumed_vout);
-
-                    let inputs = vec![TransactionInput {
-                        txid: hex::encode(consumed_txid),
-                        output_index: consumed_vout,
-                        address,
-                        amount: amount.map(Shards::from),
-                        is_mine: false,
-                        redeem_script_type: None,
-                    }];
-
-                    let fee = vm_transaction_fee(tx);
-                    return Ok(TransactionDetails {
-                        tx_type: "vm_deposit".to_string(),
-                        inputs,
-                        outputs: vec![],
-                        total_input: amount.unwrap_or(0),
-                        total_output: 0,
-                        fee,
-                    });
-                }
-            }
-
-            // Regular contract call - no UTXO inputs/outputs
-            let inputs = vec![];
-            let outputs = vec![];
-            let fee = vm_transaction_fee(tx);
-            Ok(TransactionDetails {
-                tx_type: "contract_call".to_string(),
-                inputs,
-                outputs,
-                total_input: 0,
-                total_output: 0,
-                fee,
-            })
-        }
-        Transaction::ContractDeploy(_cd_tx) => {
-            let inputs = vec![];
-            let outputs = vec![];
-            let fee = vm_transaction_fee(tx);
-            Ok(TransactionDetails {
-                tx_type: "contract_deploy".to_string(),
-                inputs,
-                outputs,
-                total_input: 0,
-                total_output: 0,
-                fee,
-            })
-        }
-        Transaction::AccountTransfer(at_tx) => {
-            let inputs = vec![];
-            let outputs = vec![TransactionOutput {
+        Transaction::ContractCall(call) => match cage_deposit_input(call, coins, receipt) {
+            Some(input) => ("vm_deposit", vec![input], vec![]),
+            None => ("contract_call", vec![], vec![]),
+        },
+        Transaction::ContractDeploy(_) => ("contract_deploy", vec![], vec![]),
+        Transaction::AccountTransfer(at_tx) => (
+            "account_transfer",
+            vec![],
+            vec![TransactionOutput {
                 index: 0,
                 amount: at_tx.amount.into(),
                 currency: "XTAL".to_string(),
@@ -301,38 +152,60 @@ pub fn extract_transaction_details(
                 script_type: "account".to_string(),
                 is_mine: false,
                 sponsored_contract: None,
-            }];
-            let fee = vm_transaction_fee(tx);
-            Ok(TransactionDetails {
-                tx_type: "account_transfer".to_string(),
-                inputs,
-                outputs,
-                total_input: 0,
-                total_output: at_tx.amount,
-                fee,
-            })
-        }
-        Transaction::VmWithdrawal(vw_tx) => {
-            let inputs = vec![];
-            let outputs = vec![TransactionOutput {
-                index: 0,
-                amount: vw_tx.output.amount.into(),
-                currency: "XTAL".to_string(),
-                address: extract_address_from_txout(&vw_tx.output),
-                script_type: "vm_withdrawal".to_string(),
-                is_mine: false,
-                sponsored_contract: None,
-            }];
-            Ok(TransactionDetails {
-                tx_type: "vm_withdrawal".to_string(),
-                inputs,
-                outputs,
-                total_input: 0,
-                total_output: vw_tx.output.amount,
-                fee: None,
-            })
-        }
+            }],
+        ),
+        Transaction::VmWithdrawal(vw_tx) => (
+            "vm_withdrawal",
+            vec![],
+            vec![plain_output(0, &vw_tx.output, "vm_withdrawal")],
+        ),
+    };
+
+    TransactionDetails {
+        tx_type: tx_type.to_string(),
+        total_input: input_total(&inputs),
+        total_output: outputs.iter().map(|output| output.amount.get()).sum(),
+        inputs,
+        outputs,
+        fee: tx.fee(coins, receipt),
     }
+}
+
+/// An output whose kind follows from the transaction rather than from its script.
+fn plain_output(index: u16, out: &TxOut, script_type: &str) -> TransactionOutput {
+    TransactionOutput {
+        index,
+        amount: out.amount.into(),
+        currency: "XTAL".to_string(),
+        address: format_script_address(&out.script_pubkey),
+        script_type: script_type.to_string(),
+        is_mine: false,
+        sponsored_contract: None,
+    }
+}
+
+/// The coin a CAGE deposit brings in. `None` for any other call.
+///
+/// The receipt is bound by consensus and notes the coin as it was, so it stays right
+/// after a leaf has removed the coin. Before the call has run there is no receipt, and
+/// the coin is looked up.
+fn cage_deposit_input(
+    call: &ContractCallTransaction,
+    coins: &SpentCoins,
+    receipt: Option<&TransactionReceipt>,
+) -> Option<TransactionInput> {
+    let position = decode_cage_deposit_outpoint(call)?;
+    receipt.and_then(vm_deposit_input_from_receipt).or_else(|| {
+        let coin = coins.get(&position);
+        Some(TransactionInput {
+            txid: hex::encode(position.0),
+            output_index: position.1,
+            address: coin.and_then(|coin| format_script_address(&coin.script_pubkey)),
+            amount: coin.map(|coin| coin.amount.into()),
+            is_mine: false,
+            redeem_script_type: None,
+        })
+    })
 }
 
 /// Decode P2SH redeem-script details from a spending input's `script_sig`.
@@ -362,24 +235,18 @@ fn redeem_script_label(redeem: &Script) -> Option<String> {
     }
 }
 
-/// Extract input details from TxIn array
-pub fn extract_inputs(
-    tx_inputs: &[TxIn],
-    blockchain: &xtal::blockchain::Blockchain,
-) -> Result<Vec<TransactionInput>, String> {
+/// Describe inputs. `coins` holds what they spend.
+pub fn extract_inputs(tx_inputs: &[TxIn], coins: &SpentCoins) -> Vec<TransactionInput> {
     let mut inputs = Vec::new();
     for inp in tx_inputs {
         // Decode any P2SH redeem script in the unlocking script up front: it both labels
-        // the input and lets us reconstruct the address when the referenced output is gone.
+        // the input and lets us reconstruct the address when the coin is not known.
         let p2sh = decode_p2sh_input(&inp.script_sig);
+        let coin = coins.get(&(inp.tx_id, inp.output_index));
 
-        // Resolve the referenced output from the live UTXO set first, then the source
-        // transaction once it has been spent.
-        let (amount, resolved_address) =
-            resolve_referenced_utxo(blockchain, &inp.tx_id, inp.output_index);
-
-        // Address precedence: resolved output -> reconstructed P2SH -> embedded pubkey.
-        let address = resolved_address
+        // Address precedence: the coin -> reconstructed P2SH -> embedded pubkey.
+        let address = coin
+            .and_then(|coin| format_script_address(&coin.script_pubkey))
             .or_else(|| p2sh.as_ref().map(|(addr, _)| addr.clone()))
             .or_else(|| {
                 extract_pubkey_from_script_sig(&inp.script_sig)
@@ -390,67 +257,26 @@ pub fn extract_inputs(
             txid: hex::encode(inp.tx_id),
             output_index: inp.output_index,
             address,
-            amount: amount.map(Shards::from),
+            amount: coin.map(|coin| coin.amount.into()),
             is_mine: false,
             redeem_script_type: p2sh.map(|(_, label)| label),
         });
     }
-    Ok(inputs)
+    inputs
 }
 
 /// Build a deposit `TransactionInput` from the first `ConsumedUtxo` in a receipt.
-///
-/// Returns `(input, total_input_amount)` for the `vm_deposit` view, or `None`
-/// when the receipt has no consumed UTXOs (pre-confirmation, non-deposit call).
-///
-/// Reading from the receipt is the consensus-bound source of truth: the UTXO
-/// row is deleted from RocksDB at leaf finalization, but
-/// `TransactionReceipt.consumed_utxos` snapshots `{position, amount, owner}`
-/// at execution time and is committed via `receipts_root`, so it remains
-/// retrievable for the lifetime of the receipt.
-fn vm_deposit_input_from_receipt(receipt: &TransactionReceipt) -> Option<(TransactionInput, u64)> {
+/// `None` when the receipt has none.
+fn vm_deposit_input_from_receipt(receipt: &TransactionReceipt) -> Option<TransactionInput> {
     let consumed = receipt.consumed_utxos.first()?;
-    let input = TransactionInput {
+    Some(TransactionInput {
         txid: hex::encode(consumed.position.tx_id),
         output_index: consumed.position.output_index,
         address: Some(format_utxo_address(&consumed.owner)),
         amount: Some(consumed.amount.into()),
         is_mine: false,
         redeem_script_type: None,
-    };
-    Some((input, consumed.amount))
-}
-
-fn resolve_referenced_utxo(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-    output_index: u16,
-) -> (Option<u64>, Option<String>) {
-    if let Ok(Some(utxo)) = blockchain.get_utxo(txid, output_index) {
-        let addr = format_script_address(&utxo.script_pubkey);
-        return (Some(utxo.amount), addr);
-    }
-
-    if let Ok(Some(source_tx)) = blockchain.get_transaction(txid) {
-        return extract_output_from_transaction(&source_tx, output_index);
-    }
-
-    (None, None)
-}
-
-/// Extract amount and address from a transaction's output at the given index
-pub fn extract_output_from_transaction(
-    tx: &Transaction,
-    output_index: u16,
-) -> (Option<u64>, Option<String>) {
-    let outputs = tx.utxo_outputs();
-
-    if let Some(output) = outputs.get(output_index as usize) {
-        let addr = format_script_address(&output.script_pubkey);
-        (Some(output.amount), addr)
-    } else {
-        (None, None)
-    }
+    })
 }
 
 /// Extract output details from TxOut array
@@ -481,7 +307,7 @@ pub fn extract_outputs(tx_outputs: &[TxOut], script_type: &str) -> Vec<Transacti
                 index: idx as u16,
                 amount: out.amount.into(),
                 currency: format!("{:?}", out.currency),
-                address: extract_address_from_txout(out),
+                address: format_script_address(&out.script_pubkey),
                 script_type: resolved_type.to_string(),
                 is_mine: false,
                 sponsored_contract: sponsored_contract_of(out),
@@ -490,19 +316,16 @@ pub fn extract_outputs(tx_outputs: &[TxOut], script_type: &str) -> Vec<Transacti
         .collect()
 }
 
-/// Extract address from a TxOut
-pub fn extract_address_from_txout(out: &TxOut) -> Option<String> {
-    format_script_address(&out.script_pubkey)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use xtal::blockchain::processing::utxo_verifier::ConsumedUtxo;
     use xtal::fruit::core::FruitType;
+    use xtal::script::p2pkh_script_pubkey;
+    use xtal::shards::Shards;
     use xtal::storage::types::UtxoPosition;
     use xtal::transaction::receipt::TxStatus;
-    use xtal::transaction::CurrencyType;
+    use xtal::transaction::StandardTransaction;
 
     fn make_receipt_with_consumed(consumed: Vec<ConsumedUtxo>) -> TransactionReceipt {
         let mut receipt =
@@ -525,7 +348,7 @@ mod tests {
         };
         let receipt = make_receipt_with_consumed(vec![consumed]);
 
-        let (input, total) = vm_deposit_input_from_receipt(&receipt)
+        let input = vm_deposit_input_from_receipt(&receipt)
             .expect("receipt with one consumed UTXO should yield a deposit input");
 
         assert_eq!(input.txid, hex::encode([0xAB; 32]));
@@ -536,12 +359,65 @@ mod tests {
             Some(format_utxo_address(&owner)).as_deref()
         );
         assert!(!input.is_mine);
-        assert_eq!(total, 12_345_678);
     }
 
     #[test]
     fn vm_deposit_input_from_receipt_returns_none_when_empty() {
         let receipt = make_receipt_with_consumed(vec![]);
         assert!(vm_deposit_input_from_receipt(&receipt).is_none());
+    }
+
+    fn payment(outputs: &[u64]) -> Transaction {
+        let spend = |tag| TxIn {
+            tx_id: [tag; 32],
+            output_index: 0,
+            script_sig: Script::new(),
+        };
+        let outputs = outputs.iter().map(|amount| coin(*amount)).collect();
+        Transaction::Standard(StandardTransaction::new(vec![spend(1), spend(2)], outputs))
+    }
+
+    fn coin(amount: u64) -> TxOut {
+        TxOut {
+            amount,
+            currency: CurrencyType::XTAL,
+            script_pubkey: p2pkh_script_pubkey(&[9; 20]),
+        }
+    }
+
+    /// The sum of the inputs that were found used to stand in for all of them.
+    #[test]
+    fn one_unknown_input_leaves_the_total_and_the_fee_unknown() {
+        let tx = payment(&[500]);
+        let mut coins = SpentCoins::from([(([1; 32], 0), coin(600))]);
+        let details = extract_transaction_details(&tx, &coins, None);
+        assert_eq!(details.inputs[0].amount, Some(Shards(600)));
+        assert_eq!(details.inputs[1].amount, None);
+        assert_eq!((details.total_input, details.fee), (None, None));
+
+        coins.insert(([2; 32], 0), coin(50));
+        let details = extract_transaction_details(&tx, &coins, None);
+        assert_eq!((details.total_input, details.fee), (Some(650), Some(150)));
+        assert_eq!(details.total_output, 500);
+    }
+
+    #[test]
+    fn a_stored_input_answers_for_its_own_coin_only() {
+        let noted = |tag, amount| InputDetail {
+            txid: hex::encode([tag; 32]),
+            index: 0,
+            amount,
+            address: Some(format_utxo_address(&[9; 20])),
+        };
+        let stored = [noted(2, 50), noted(3, 0)];
+        assert!(stored_coin(&stored, &([1; 32], 0)).is_none());
+        assert!(stored_coin(&stored, &([2; 32], 1)).is_none());
+        // The wallet noted 0 for a coin it did not know.
+        assert!(stored_coin(&stored, &([3; 32], 0)).is_none());
+        let found = stored_coin(&stored, &([2; 32], 0)).unwrap();
+        assert_eq!(
+            (found.amount, found.script_pubkey),
+            (50, coin(50).script_pubkey)
+        );
     }
 }

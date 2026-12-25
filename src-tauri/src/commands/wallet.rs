@@ -24,10 +24,11 @@ use xtal::crypto::hash_public_key;
 use xtal::gas::TX_BASE_GAS;
 use xtal::interfaces::ChainDataProvider;
 use xtal::interfaces::UtxoData;
-use xtal::node::services::Services;
+use xtal::node::services::{Services, TransactionLocation, TransactionStage};
 use xtal::script::{
     extract_address_from_script, extract_pkh_from_script, parse_stake_or_unstake_script, TimeLock,
 };
+use xtal::storage::types::SpentCoins;
 use xtal::transaction::builders::MIN_CALL_GAS;
 use xtal::transaction::receipt::{BlockReceipts, StoredReceipt, TransactionReceipt};
 use xtal::transaction::{
@@ -52,8 +53,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::commands::contract::decode_hex_address;
 use crate::commands::tx_detail_utils::{
-    extract_inputs, extract_output_from_transaction, extract_transaction_details,
-    vm_transaction_fee, TransactionDetails,
+    extract_inputs, extract_transaction_details, known_coins, resolve_output, TransactionDetails,
 };
 use crate::events::{emit_wallet_loaded, emit_wallet_unloaded, get_wallet_pkh_set};
 use crate::state::AppState;
@@ -631,29 +631,6 @@ pub(crate) fn shorten_txid_like_tokens(message: &str) -> String {
     shortened
 }
 
-impl From<xtal::transaction::receipt::TransactionReceipt> for TransactionReceiptDetail {
-    fn from(receipt: xtal::transaction::receipt::TransactionReceipt) -> Self {
-        Self {
-            status: execution_status_label(&receipt.status),
-            block_height: receipt.block_height,
-            transaction_index: receipt.tx_index,
-            gas_used: receipt.gas_used,
-            gas_price: receipt.gas_price,
-            fee_paid: receipt.fee_paid.into(),
-            contract_address: receipt
-                .contract_address
-                .map(|address| format!("0x{}", hex::encode(address))),
-            events: receipt
-                .events
-                .iter()
-                .map(ContractEventDetail::from)
-                .collect(),
-            return_data: format!("0x{}", hex::encode(receipt.return_data)),
-            error: receipt.error,
-        }
-    }
-}
-
 impl From<StoredReceipt> for TransactionReceiptDetail {
     fn from(stored: StoredReceipt) -> Self {
         let receipt = stored.receipt;
@@ -715,7 +692,8 @@ pub enum TransactionDetailPayload {
 pub struct UTXODetail {
     pub inputs: Vec<TransactionInput>,
     pub outputs: Vec<TransactionOutput>,
-    pub total_input: Shards,
+    /// `None` when one of the inputs has no known value
+    pub total_input: Option<Shards>,
     pub total_output: Shards,
     pub net_amount: SignedShards,
     pub bridge: Option<UTXOBridgeDetail>,
@@ -751,7 +729,7 @@ pub struct VMDetail {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VMBridgeDetail {
     VmDeposit {
-        deposited_amount: Shards,
+        deposited_amount: Option<Shards>,
         source_input: Option<TransactionInput>,
     },
     CageWithdrawal {
@@ -798,11 +776,27 @@ enum WalletHistorySurface {
 
 pub(crate) struct ResolvedTransactionContext {
     pub(crate) tx: Transaction,
+    /// Height of the leaf that made it final.
     pub(crate) block_height: Option<u64>,
-    pub(crate) block_hash: Option<String>,
+    /// The leaf that holds it, or the stem that ran it.
+    pub(crate) block_hash: Option<[u8; 32]>,
     pub(crate) timestamp: u64,
     pub(crate) confirmations: u32,
-    pub(crate) is_pending: bool,
+}
+
+impl ResolvedTransactionContext {
+    fn on_chain(tx: Transaction, location: &TransactionLocation) -> Self {
+        let block = location.block.as_ref();
+        Self {
+            tx,
+            block_height: location.finalizing_leaf_height,
+            block_hash: block.map(|block| block.hash),
+            timestamp: block.map_or(0, |block| block.timestamp),
+            confirmations: location
+                .confirmations
+                .map_or(0, |leaves| u32::try_from(leaves).unwrap_or(u32::MAX)),
+        }
+    }
 }
 
 struct DecodedCageWithdrawalCall {
@@ -2569,29 +2563,13 @@ fn read_transaction_history(
             }
         }
         if incoming_amount > 0 {
-            let fee = tx
-                .utxo_inputs()
-                .and_then(|inputs| extract_inputs(inputs, blockchain).ok())
-                .map(|parsed| {
-                    let total_in: u64 = parsed
-                        .iter()
-                        .filter_map(|i| i.amount)
-                        .map(Shards::get)
-                        .sum();
-                    let total_out: u64 = tx.utxo_outputs().iter().map(|o| o.amount).sum();
-                    if total_in > 0 && parsed.iter().all(|i| i.amount.is_some()) {
-                        total_in.saturating_sub(total_out)
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0);
+            let coins = known_coins(services, &tx, None, None);
 
             seen_txids.insert(tx_hash);
             transactions.push(TransactionSummary {
                 txid: hex::encode(tx_hash),
                 amount: (incoming_amount as i64).into(), // Positive for incoming
-                fee: fee.into(),
+                fee: tx.fee(&coins, None).unwrap_or(0).into(),
                 confirmations: 0,
                 timestamp: now,
                 tx_type: "receive".to_string(),
@@ -2602,36 +2580,6 @@ fn read_transaction_history(
             {
                 let queries = WalletQueries::new(db.connection()).for_wallet(wallet_id.as_str());
                 if queries.get_transaction(&tx_hash).ok().flatten().is_none() {
-                    let input_details = tx.utxo_inputs().and_then(|inputs| {
-                        let details: Vec<InputDetail> = inputs
-                            .iter()
-                            .map(|input| {
-                                let (amount, address) = if let Ok(Some(utxo)) =
-                                    blockchain.get_utxo(&input.tx_id, input.output_index)
-                                {
-                                    let address = extract_pkh_from_script(&utxo.script_pubkey)
-                                        .map(|pkh| format_utxo_address(&pkh));
-                                    (utxo.amount, address)
-                                } else {
-                                    (0, None)
-                                };
-
-                                InputDetail {
-                                    txid: hex::encode(input.tx_id),
-                                    index: input.output_index,
-                                    amount,
-                                    address,
-                                }
-                            })
-                            .collect();
-
-                        if details.is_empty() {
-                            None
-                        } else {
-                            InputDetail::serialize_list(&details)
-                        }
-                    });
-
                     let record = TransactionRecord {
                         txid: tx_hash,
                         raw_tx: tx.encode(),
@@ -2644,7 +2592,7 @@ fn read_transaction_history(
                         confirmation: None,
                         expires_at: None,
                         priority: None,
-                        input_details,
+                        input_details: note_inputs(&tx, &coins),
                         execution_status: None,
                     };
 
@@ -2671,49 +2619,9 @@ fn read_transaction_history(
             continue;
         };
         let found_tx = &included.tx;
-        let no_fee = matches!(
-            found_tx,
-            Transaction::Coinbase(_) | Transaction::VmWithdrawal(_)
-        );
-        let (input_details, tx_fee) = if no_fee {
-            (None, 0)
-        } else {
-            let parsed_inputs = found_tx
-                .utxo_inputs()
-                .and_then(|inputs| extract_inputs(inputs, blockchain).ok());
-
-            let input_details = parsed_inputs.as_ref().and_then(|parsed| {
-                let details: Vec<InputDetail> = parsed
-                    .iter()
-                    .map(|i| InputDetail {
-                        txid: i.txid.clone(),
-                        index: i.output_index,
-                        amount: i.amount.map(Shards::get).unwrap_or(0),
-                        address: i.address.clone(),
-                    })
-                    .collect();
-                InputDetail::serialize_list(&details)
-            });
-
-            let fee = parsed_inputs
-                .as_ref()
-                .map(|parsed| {
-                    let total_in: u64 = parsed
-                        .iter()
-                        .filter_map(|i| i.amount)
-                        .map(Shards::get)
-                        .sum();
-                    let total_out: u64 = found_tx.utxo_outputs().iter().map(|o| o.amount).sum();
-                    if total_in > 0 && parsed.iter().all(|i| i.amount.is_some()) {
-                        total_in.saturating_sub(total_out)
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0);
-
-            (input_details, fee)
-        };
+        let leaf = blockchain.leaf_hash_at(included.height as usize);
+        let coins = known_coins(services, found_tx, leaf.as_ref(), None);
+        let input_details = note_inputs(found_tx, &coins);
 
         // Use the same sign, ownership and maturity rules on the first
         // refresh as on subsequent reads from the wallet database.
@@ -2727,7 +2635,7 @@ fn read_transaction_history(
             raw_tx: found_tx.encode(),
             tx_type,
             amount,
-            fee: (!no_fee).then_some(tx_fee),
+            fee: found_tx.fee(&coins, None),
             to_address: None,
             memo: None,
             created_at: included.timestamp as i64,
@@ -2836,18 +2744,11 @@ fn read_transaction_detail(
         .map_err(|_| "Invalid txid length")?;
 
     let blockchain = services.blockchain();
-    let mempool = services.mempool();
-    let current_leaf_height = blockchain.get_current_leaf_height();
 
-    // Try to find the transaction: first in pending, then in mempool, then on chain
     let mut raw_tx_bytes: Option<Vec<u8>> = None;
     let mut wallet_record: Option<TransactionRecord> = None;
     let mut pending_timestamp = 0u64;
-    let mut pending_fee = 0u64;
-    let mut stored_input_details: Option<String> = None;
     let mut execution_status: Option<String> = None;
-    let mut raw_receipt: Option<TransactionReceipt> = None;
-    let mut receipt: Option<TransactionReceiptDetail> = None;
 
     // Check wallet database for tracked transaction
     if let Some((db, wid)) = wallet.and_then(|w| w.database().zip(w.current_wallet_id())) {
@@ -2861,65 +2762,39 @@ fn read_transaction_detail(
                 raw_tx_bytes = Some(tx_record.raw_tx.clone());
             }
             pending_timestamp = tx_record.created_at as u64;
-            pending_fee = tx_record.fee.unwrap_or(0);
-            stored_input_details = tx_record.input_details.clone();
             execution_status = tx_record
                 .execution_status
                 .map(|status| status.as_str().to_string());
         }
     }
 
-    // Always prioritize blockchain receipts over cached ones to ensure we have the most current status.
-    // This is critical because:
-    // 1. Live stem receipts are temporary (disappear when leaf persists)
-    // 2. Persisted receipts (from confirmed leaves) are authoritative
-    // 3. Wallet DB cache should only be a fallback when blockchain has no receipt yet
-    if let Some(br) = lookup_live_stem_receipt(blockchain.as_ref(), &txid_bytes) {
-        execution_status = Some(execution_status_label(&br.status));
-        receipt = Some(TransactionReceiptDetail::from(br.clone()));
-        raw_receipt = Some(br);
-    } else if let Some(stored) = lookup_persisted_receipt(blockchain.as_ref(), &txid_bytes) {
+    // The chain's receipt is the current one. The wallet's own status only counts until
+    // there is one.
+    let stored_receipt = lookup_canonical_receipt(blockchain, &txid_bytes);
+    if let Some(stored) = &stored_receipt {
         execution_status = Some(execution_status_label(&stored.receipt.status));
-        receipt = Some(TransactionReceiptDetail::from(stored.clone()));
-        raw_receipt = Some(stored.receipt);
     }
-    // Note: If no blockchain receipt found, we use the wallet DB receipt already captured above
+    let raw_receipt = stored_receipt.as_ref().map(|stored| &stored.receipt);
 
-    let mempool_tx = mempool
-        .get_transaction_by_hash(&txid_bytes)
-        .map(|tx| tx.as_ref().clone());
-    if mempool_tx.is_some() && pending_timestamp == 0 {
-        pending_timestamp = current_unix_timestamp();
-    }
-
-    let resolved = resolve_transaction_context(
-        blockchain.as_ref(),
-        &txid_bytes,
-        current_leaf_height,
-        raw_tx_bytes.as_deref(),
-        wallet_record.as_ref(),
-        mempool_tx,
-        pending_timestamp,
-    )?;
     let ResolvedTransactionContext {
         tx,
         block_height,
         block_hash,
         timestamp,
         confirmations,
-        is_pending: resolved_pending,
-    } = resolved;
-    let is_pending = resolved_pending;
-
-    // Extract transaction details based on type
-    let details = extract_transaction_details(
-        &tx,
-        blockchain,
-        is_pending,
-        pending_fee,
-        stored_input_details,
-        raw_receipt.as_ref(),
+    } = resolve_transaction_context(
+        services,
+        &txid_bytes,
+        raw_tx_bytes.as_deref(),
+        wallet_record.as_ref(),
+        pending_timestamp,
     )?;
+
+    let stored_inputs = wallet_record
+        .as_ref()
+        .and_then(|record| record.input_details.as_deref());
+    let coins = known_coins(services, &tx, block_hash.as_ref(), stored_inputs);
+    let details = extract_transaction_details(&tx, &coins, raw_receipt);
 
     let mut wallet_addresses = wallet
         .map(|w| get_wallet_addresses(w))
@@ -2939,9 +2814,25 @@ fn read_transaction_detail(
         block_height,
         wallet_addresses: &wallet_addresses,
         execution_status,
-        raw_receipt: raw_receipt.as_ref(),
-        receipt,
+        raw_receipt,
+        receipt: stored_receipt.clone().map(TransactionReceiptDetail::from),
     }))
+}
+
+/// Keep a record of what a transaction spends, for when the node no longer knows. An
+/// input of unknown value is noted with 0.
+fn note_inputs(tx: &Transaction, coins: &SpentCoins) -> Option<String> {
+    tx.input_refs().next()?;
+    let inputs = extract_inputs(tx.utxo_inputs()?, coins)
+        .into_iter()
+        .map(|input| InputDetail {
+            txid: input.txid,
+            index: input.output_index,
+            amount: input.amount.map_or(0, Shards::get),
+            address: input.address,
+        })
+        .collect::<Vec<_>>();
+    InputDetail::serialize_list(&inputs)
 }
 
 fn current_unix_timestamp() -> u64 {
@@ -2977,7 +2868,7 @@ fn build_utxo_detail(
     tx: &Transaction,
     inputs: Vec<TransactionInput>,
     outputs: Vec<TransactionOutput>,
-    total_input: u64,
+    total_input: Option<u64>,
     total_output: u64,
     net_amount: i64,
 ) -> UTXODetail {
@@ -2992,7 +2883,7 @@ fn build_utxo_detail(
     UTXODetail {
         inputs,
         outputs,
-        total_input: total_input.into(),
+        total_input: total_input.map(Shards::from),
         total_output: total_output.into(),
         net_amount: net_amount.into(),
         bridge,
@@ -3003,14 +2894,14 @@ fn build_vm_detail(
     tx: &Transaction,
     tx_type: &str,
     inputs: &[TransactionInput],
-    total_input: u64,
+    total_input: Option<u64>,
     raw_receipt: Option<&TransactionReceipt>,
 ) -> VMDetail {
     match tx {
         Transaction::ContractCall(call_tx) => {
             let bridge = if tx_type == "vm_deposit" {
                 Some(VMBridgeDetail::VmDeposit {
-                    deposited_amount: total_input.into(),
+                    deposited_amount: total_input.map(Shards::from),
                     source_input: inputs.first().cloned(),
                 })
             } else {
@@ -3213,7 +3104,7 @@ pub(crate) struct TransactionDetailParts<'a> {
     pub details: TransactionDetails,
     pub confirmations: u32,
     pub timestamp: u64,
-    pub block_hash: Option<String>,
+    pub block_hash: Option<[u8; 32]>,
     pub block_height: Option<u64>,
     pub wallet_addresses: &'a HashSet<String>,
     pub execution_status: Option<String>,
@@ -3284,7 +3175,7 @@ pub(crate) fn build_transaction_detail_response(
         fee: fee.map(Shards::from),
         confirmations,
         timestamp,
-        block_hash,
+        block_hash: block_hash.map(hex::encode),
         block_height,
         execution_status,
         receipt,
@@ -3298,7 +3189,9 @@ fn is_cage_deposit_call(call_tx: &ContractCallTransaction) -> bool {
         && call_tx.data.len() >= 66
 }
 
-fn decode_cage_deposit_outpoint(call_tx: &ContractCallTransaction) -> Option<([u8; 32], u16)> {
+pub(crate) fn decode_cage_deposit_outpoint(
+    call_tx: &ContractCallTransaction,
+) -> Option<([u8; 32], u16)> {
     if !is_cage_deposit_call(call_tx) {
         return None;
     }
@@ -3312,22 +3205,6 @@ fn amount_from_stored_inputs(stored_input_details: Option<&str>) -> Option<u64> 
     stored_input_details
         .and_then(InputDetail::deserialize_list)
         .and_then(|inputs| inputs.first().map(|input| input.amount))
-}
-
-fn resolve_referenced_output_amount(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-    output_index: u16,
-) -> Option<u64> {
-    if let Ok(Some(utxo)) = blockchain.get_utxo(txid, output_index) {
-        return Some(utxo.amount);
-    }
-
-    blockchain
-        .get_transaction(txid)
-        .ok()
-        .flatten()
-        .and_then(|source_tx| extract_output_from_transaction(&source_tx, output_index).0)
 }
 
 fn decode_cage_deposit_owner_credit(
@@ -3396,7 +3273,7 @@ fn cage_deposit_amount(
     amount_from_stored_inputs(stored_input_details).or_else(|| {
         let blockchain = blockchain?;
         let (txid, output_index) = decode_cage_deposit_outpoint(call_tx)?;
-        resolve_referenced_output_amount(blockchain, &txid, output_index)
+        resolve_output(blockchain, &txid, output_index).map(|coin| coin.amount)
     })
 }
 
@@ -3423,7 +3300,7 @@ fn classify_vm_wallet_transaction(
                 return None;
             }
 
-            let fee = vm_transaction_fee(tx).unwrap_or(0);
+            let fee = tx.fee(&SpentCoins::new(), raw_receipt).unwrap_or(0);
             let summary_amount = if sender_watched {
                 -(transfer_tx.amount as i64)
             } else {
@@ -3445,7 +3322,7 @@ fn classify_vm_wallet_transaction(
                 return None;
             }
 
-            let fee = vm_transaction_fee(tx).unwrap_or(0);
+            let fee = tx.fee(&SpentCoins::new(), raw_receipt).unwrap_or(0);
 
             if is_cage_deposit_call(call_tx) {
                 if !caller_watched {
@@ -3515,7 +3392,7 @@ fn classify_vm_wallet_transaction(
                 return None;
             }
 
-            let fee = vm_transaction_fee(tx).unwrap_or(0);
+            let fee = tx.fee(&SpentCoins::new(), raw_receipt).unwrap_or(0);
 
             Some(VmWalletTransactionView {
                 tx_type: WalletHistoryTxType::Canonical(TransactionType::ContractDeploy),
@@ -3529,7 +3406,7 @@ fn classify_vm_wallet_transaction(
 
 /// A leaf confirms its own UTXO transactions. A stem inherits the previous
 /// leaf's height, but only the following leaf confirms its transactions.
-pub(crate) fn transaction_leaf_height(
+fn transaction_leaf_height(
     blockchain: &xtal::blockchain::Blockchain,
     block: &Block,
     tip: u64,
@@ -3556,7 +3433,7 @@ fn finalizing_leaf_height(
 }
 
 /// Count the containing leaf once. Missing or future leaves have no confirmations.
-pub(crate) fn leaf_confirmations(tip: u64, leaf_height: Option<u64>) -> u32 {
+fn leaf_confirmations(tip: u64, leaf_height: Option<u64>) -> u32 {
     leaf_height
         .and_then(|height| tip.checked_sub(height))
         .map_or(0, |age| {
@@ -3602,16 +3479,8 @@ fn vm_summary_from_record(
     }
 
     let tx = Transaction::decode(&mut record.raw_tx.as_slice()).ok()?;
-    let live_receipt = lookup_live_stem_receipt(blockchain, &record.txid);
-    let canonical_receipt = if live_receipt.is_none() {
-        lookup_persisted_receipt(blockchain, &record.txid)
-    } else {
-        None
-    };
-    let raw_receipt = canonical_receipt
-        .as_ref()
-        .map(|stored| &stored.receipt)
-        .or(live_receipt.as_ref());
+    let canonical_receipt = lookup_canonical_receipt(blockchain, &record.txid);
+    let raw_receipt = canonical_receipt.as_ref().map(|stored| &stored.receipt);
 
     let view = classify_vm_wallet_transaction(
         Some(blockchain),
@@ -3663,11 +3532,10 @@ fn pending_transaction_context(tx: Transaction, timestamp: u64) -> ResolvedTrans
             timestamp
         },
         confirmations: 0,
-        is_pending: true,
     }
 }
 
-pub(crate) fn find_transaction_in_block_or_fruits(
+fn find_transaction_in_block_or_fruits(
     blockchain: &xtal::blockchain::Blockchain,
     block: &xtal::blockchain::Block,
     txid: &[u8; 32],
@@ -3696,119 +3564,22 @@ pub(crate) fn find_transaction_in_block_or_fruits(
     None
 }
 
-fn resolve_active_stem_transaction_context(
+/// Place a transaction in a block that is already at hand.
+pub(crate) fn transaction_context_in_block(
     blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-) -> Option<ResolvedTransactionContext> {
-    for ((stem_hash, _nonce), stem_timestamp) in blockchain.get_stems_since_last_leaf() {
-        let Ok(stem_block) = blockchain.get_block_by_hash(&stem_hash) else {
-            continue;
-        };
-
-        let Some(tx) = find_transaction_in_block_or_fruits(blockchain, &stem_block, txid) else {
-            continue;
-        };
-
-        return Some(ResolvedTransactionContext {
-            tx,
-            block_height: None,
-            block_hash: Some(hex::encode(stem_hash)),
-            timestamp: stem_block.header.timestamp.max(stem_timestamp),
-            confirmations: 0,
-            is_pending: false,
-        });
-    }
-
-    None
-}
-
-/// Resolve a VM transaction (carried in a fruit) via the dedicated `vm_tx_index`,
-/// covering historical epochs that `resolve_active_stem_transaction_context` (current
-/// epoch only) and `resolve_finalized_transaction_context` (leaf `tx_index`) both miss.
-fn resolve_vm_indexed_transaction_context(
-    blockchain: &xtal::blockchain::Blockchain,
+    block: &Block,
     txid: &[u8; 32],
     current_leaf_height: u64,
 ) -> Option<ResolvedTransactionContext> {
-    let location = blockchain.get_vm_transaction_location(txid)?;
-
-    // Carrier stem — for block_hash/timestamp display, and as the fallback search target
-    // for legacy index rows written before fruit hashes were recorded.
-    let stem_block = blockchain
-        .get_block_by_height(location.stem_height)
-        .ok()
-        .flatten();
-
-    // Primary: jump straight to the indexed fruit body (archival, epoch-independent).
-    let tx = location
-        .fruit_hash
-        .and_then(|fruit_hash| blockchain.get_fruit_by_hash(&fruit_hash, None))
-        .and_then(|fruit| {
-            fruit
-                .transactions
-                .iter()
-                .find(|fruit_tx| fruit_tx.hash() == *txid)
-                .map(|tx| tx.as_transaction().clone())
-        })
-        .or_else(|| {
-            stem_block
-                .as_ref()
-                .and_then(|block| find_transaction_in_block_or_fruits(blockchain, block, txid))
-        })?;
-
-    Some(ResolvedTransactionContext {
-        tx,
-        block_height: Some(location.leaf_height),
-        block_hash: stem_block.as_ref().map(|block| hex::encode(block.hash())),
-        timestamp: stem_block
-            .as_ref()
-            .map_or(0, |block| block.header.timestamp),
-        confirmations: leaf_confirmations(current_leaf_height, Some(location.leaf_height)),
-        is_pending: false,
-    })
-}
-
-fn resolve_finalized_transaction_context(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-    current_leaf_height: u64,
-) -> Result<Option<ResolvedTransactionContext>, String> {
-    let Some(index) = blockchain
-        .get_transaction_index(txid)
-        .map_err(|e| format!("Failed to lookup transaction index: {}", e))?
-    else {
-        return Ok(None);
-    };
-
-    let block = blockchain
-        .get_block_by_hash_arc(&index.block_hash)
-        .map_err(|e| format!("Failed to load block: {}", e))?;
-    // Index rebuilds can store total height. Only the canonical block
-    // determines the leaf that counts toward confirmations.
-    Ok(confirmed_record_context_from_block(
-        blockchain,
-        block,
-        txid,
-        current_leaf_height,
-    ))
-}
-
-fn confirmed_record_context_from_block(
-    blockchain: &xtal::blockchain::Blockchain,
-    block: Arc<Block>,
-    txid: &[u8; 32],
-    current_leaf_height: u64,
-) -> Option<ResolvedTransactionContext> {
-    let tx = find_transaction_in_block_or_fruits(blockchain, &block, txid)?;
-    let block_height = transaction_leaf_height(blockchain, &block, current_leaf_height);
+    let tx = find_transaction_in_block_or_fruits(blockchain, block, txid)?;
+    let block_height = transaction_leaf_height(blockchain, block, current_leaf_height);
 
     Some(ResolvedTransactionContext {
         tx,
         block_height,
-        block_hash: Some(hex::encode(block.hash())),
+        block_hash: Some(block.hash()),
         timestamp: block.header.timestamp,
         confirmations: leaf_confirmations(current_leaf_height, block_height),
-        is_pending: false,
     })
 }
 
@@ -3831,7 +3602,7 @@ fn resolve_confirmed_wallet_record_context(
     {
         if tried_hashes.insert(block.hash()) {
             if let Some(context) =
-                confirmed_record_context_from_block(blockchain, block, txid, current_leaf_height)
+                transaction_context_in_block(blockchain, &block, txid, current_leaf_height)
             {
                 return Ok(Some(context));
             }
@@ -3844,7 +3615,7 @@ fn resolve_confirmed_wallet_record_context(
     {
         if tried_hashes.insert(block.hash()) {
             if let Some(context) =
-                confirmed_record_context_from_block(blockchain, block, txid, current_leaf_height)
+                transaction_context_in_block(blockchain, &block, txid, current_leaf_height)
             {
                 return Ok(Some(context));
             }
@@ -3880,109 +3651,68 @@ fn resolve_utxo_transaction_context(
     Ok(Some(ResolvedTransactionContext {
         tx,
         block_height: Some(creation_height),
-        block_hash: Some(hex::encode(block.hash())),
+        block_hash: Some(block.hash()),
         timestamp: block.header.timestamp,
         confirmations: leaf_confirmations(current_leaf_height, Some(creation_height)),
-        is_pending: false,
     }))
 }
 
+/// Find a transaction and where it is.
+///
+/// `raw_tx_bytes` is what the wallet stored. Such a transaction is looked up on the
+/// chain first, and shown as pending if nothing places it. Any other one is taken from
+/// the pool first.
 pub(crate) fn resolve_transaction_context(
-    blockchain: &xtal::blockchain::Blockchain,
+    services: &Services,
     txid: &[u8; 32],
-    current_leaf_height: u64,
     raw_tx_bytes: Option<&[u8]>,
     wallet_record: Option<&TransactionRecord>,
-    mempool_tx: Option<Transaction>,
     pending_timestamp: u64,
 ) -> Result<ResolvedTransactionContext, String> {
-    if let Some(bytes) = raw_tx_bytes {
-        let mut tx_bytes = bytes;
-        let decoded_tx = Transaction::decode(&mut tx_bytes)
-            .map_err(|e| format!("Failed to decode transaction: {:?}", e))?;
+    let blockchain = services.blockchain();
+    let current_leaf_height = blockchain.get_current_leaf_height();
+    let stored_tx = raw_tx_bytes
+        .map(|mut bytes| Transaction::decode(&mut bytes))
+        .transpose()
+        .map_err(|e| format!("Failed to decode transaction: {:?}", e))?;
 
-        if let Some(context) = resolve_active_stem_transaction_context(blockchain, txid) {
-            return Ok(context);
-        }
-
-        if let Some(context) =
-            resolve_vm_indexed_transaction_context(blockchain, txid, current_leaf_height)
-        {
-            return Ok(context);
-        }
-
-        if let Some(context) =
-            resolve_finalized_transaction_context(blockchain, txid, current_leaf_height)?
-        {
-            return Ok(context);
-        }
-
-        if let Some(tx) = mempool_tx {
+    if stored_tx.is_none() {
+        if let Some(tx) = services.mempool().get_transaction_by_hash(txid) {
+            let tx = tx.as_ref().clone();
             return Ok(pending_transaction_context(tx, pending_timestamp));
         }
+    }
 
-        if let Some(record) = wallet_record {
-            if let Some(context) = resolve_confirmed_wallet_record_context(
-                blockchain,
-                txid,
-                record,
-                current_leaf_height,
-            )? {
-                return Ok(context);
+    let located = services
+        .locate_transaction(txid)
+        .map_err(|e| format!("Failed to look up transaction: {}", e))?;
+    if let Some(located) = located {
+        let tx = located.transaction.as_ref().clone();
+        return Ok(match located.location {
+            Some(location) if located.stage != TransactionStage::Pending => {
+                ResolvedTransactionContext::on_chain(tx, &location)
             }
-        }
-
-        return Ok(pending_transaction_context(decoded_tx, pending_timestamp));
+            _ => pending_transaction_context(tx, pending_timestamp),
+        });
     }
 
-    if let Some(tx) = mempool_tx {
-        return Ok(pending_transaction_context(tx, pending_timestamp));
-    }
-
-    if let Some(context) = resolve_active_stem_transaction_context(blockchain, txid) {
-        return Ok(context);
-    }
-
-    if let Some(context) =
-        resolve_vm_indexed_transaction_context(blockchain, txid, current_leaf_height)
-    {
-        return Ok(context);
-    }
-
-    if let Some(context) =
-        resolve_finalized_transaction_context(blockchain, txid, current_leaf_height)?
-    {
-        return Ok(context);
-    }
-
-    if let Some(context) = resolve_utxo_transaction_context(blockchain, txid, current_leaf_height)?
-    {
-        return Ok(context);
-    }
-
-    Err("Transaction not found".to_string())
-}
-
-fn lookup_live_stem_receipt(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-) -> Option<TransactionReceipt> {
-    for ((stem_hash, _nonce), _) in blockchain.get_stems_since_last_leaf() {
-        let Some(metadata) = blockchain.get_stem_metadata(&stem_hash) else {
-            continue;
-        };
-
-        for receipts in metadata.block_receipts.receipts_by_fruit.values() {
-            if let Some(receipt) = receipts.iter().find(|receipt| receipt.tx_hash == *txid) {
-                return Some(receipt.clone());
-            }
+    // A node without a transaction index cannot place a UTXO transaction by its hash.
+    let Some(stored_tx) = stored_tx else {
+        return resolve_utxo_transaction_context(blockchain, txid, current_leaf_height)?
+            .ok_or_else(|| "Transaction not found".to_string());
+    };
+    if let Some(record) = wallet_record {
+        if let Some(context) =
+            resolve_confirmed_wallet_record_context(blockchain, txid, record, current_leaf_height)?
+        {
+            return Ok(context);
         }
     }
-
-    None
+    Ok(pending_transaction_context(stored_tx, pending_timestamp))
 }
 
-fn lookup_persisted_receipt(
+/// The receipt of the run that counted, if the stem that ran it is on the chain.
+fn lookup_canonical_receipt(
     blockchain: &xtal::blockchain::Blockchain,
     txid: &[u8; 32],
 ) -> Option<StoredReceipt> {
@@ -4020,14 +3750,6 @@ fn block_receipts_contains_tx(block_receipts: &BlockReceipts, txid: &[u8; 32]) -
         .any(|receipts| receipts.iter().any(|receipt| receipt.tx_hash == *txid))
 }
 
-fn lookup_any_receipt(
-    blockchain: &xtal::blockchain::Blockchain,
-    txid: &[u8; 32],
-) -> Option<TransactionReceipt> {
-    lookup_live_stem_receipt(blockchain, txid)
-        .or_else(|| lookup_persisted_receipt(blockchain, txid).map(|stored| stored.receipt))
-}
-
 fn collect_pending_vm_mempool_transactions(
     blockchain: &xtal::blockchain::Blockchain,
     mempool: &xtal::mempool::Mempool,
@@ -4059,7 +3781,8 @@ fn collect_pending_vm_mempool_transactions(
             continue;
         }
 
-        let raw_receipt = lookup_any_receipt(blockchain, &tx_hash);
+        let raw_receipt =
+            lookup_canonical_receipt(blockchain, &tx_hash).map(|stored| stored.receipt);
         let Some(view) = classify_vm_wallet_transaction(
             Some(blockchain),
             &tx,
@@ -5503,7 +5226,7 @@ mod tests {
             source: caller,
         });
 
-        let detail = build_vm_detail(&tx, "contract_call", &[], 0, Some(&receipt));
+        let detail = build_vm_detail(&tx, "contract_call", &[], Some(0), Some(&receipt));
 
         match detail.bridge {
             Some(VMBridgeDetail::CageWithdrawal {

@@ -149,7 +149,8 @@ export type UTXOBridgeDetail = {
 export type VMBridgeDetail =
   | {
       kind: "vm_deposit";
-      depositedAmount: string;
+      /** Missing when the deposited coin is not known */
+      depositedAmount?: string | null;
       sourceInput?: TransactionInput;
     }
   | {
@@ -164,7 +165,8 @@ export interface UTXODetail {
   kind: "utxo";
   inputs: TransactionInput[];
   outputs: TransactionOutput[];
-  totalInput: string;
+  /** `null` when one of the inputs has no known value */
+  totalInput: string | null;
   totalOutput: string;
   netAmount: string;
   bridge?: UTXOBridgeDetail;
@@ -197,8 +199,8 @@ export interface TransactionDetail {
   txType: string;
   /** UTXO- or VM-specific detail payload */
   detail: UTXODetail | VMDetail;
-  /** Transaction fee (if applicable, in shards) */
-  fee?: string;
+  /** Fee in shards: paid once it has run, reserved before. `null` if none or not known */
+  fee?: string | null;
   /** Number of confirmations (0 for pending) */
   confirmations: number;
   /** Block timestamp or submission time for pending */
@@ -385,7 +387,8 @@ export interface MempoolTransactionDetail {
   // UTXO-specific
   inputs?: TransactionInput[];
   outputs?: TransactionOutput[];
-  totalInput?: string;
+  /** `null` when one of the inputs has no known value */
+  totalInput?: string | null;
   totalOutput?: string;
 
   // VM-specific

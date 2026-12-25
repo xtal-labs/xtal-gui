@@ -350,7 +350,7 @@ export function MempoolTransactionDetailPanel({
                         Total Input
                       </span>
                       <AmountDisplay
-                        amount={detail.totalInput ?? 0}
+                        amount={detail.totalInput}
                         size="sm"
                       />
                     </div>

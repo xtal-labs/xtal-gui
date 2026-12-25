@@ -202,6 +202,16 @@ function getBridgeHint(detail: TransactionDetail) {
   }
 }
 
+/** Until a VM transaction has run, its fee is the gas that it reserves. */
+function feeLabel(detail: TransactionDetail) {
+  return detail.receipt ? "Fee" : "Max Fee";
+}
+
+/** The chain pays these out. For any other transaction, no fee means that it is not known. */
+function paysNoFee(txType: string) {
+  return txType === "coinbase" || txType === "vm_withdrawal";
+}
+
 function getAmountPresentation(detail: TransactionDetail) {
   const payload = detail.detail;
 
@@ -236,7 +246,7 @@ function getAmountPresentation(detail: TransactionDetail) {
     case "vm_deposit":
       return {
         label: "Deposited",
-        amount: payload.bridge?.depositedAmount ?? 0,
+        amount: payload.bridge?.depositedAmount,
         positive: true,
         negative: false,
       };
@@ -257,14 +267,14 @@ function getAmountPresentation(detail: TransactionDetail) {
         };
       }
       return {
-        label: "Max Fee",
+        label: feeLabel(detail),
         amount: detail.fee ?? 0,
         positive: false,
         negative: false,
       };
     default:
       return {
-        label: "Max Fee",
+        label: feeLabel(detail),
         amount: detail.fee ?? 0,
         positive: false,
         negative: false,
@@ -435,7 +445,7 @@ function UtxoDetailBody({
             <span className="text-foreground-muted font-heading">Total Output</span>
             <AmountDisplay amount={utxoDetail.totalOutput} size="sm" />
           </div>
-          {detail.fee !== undefined && toShards(detail.fee) > 0n && (
+          {toShards(detail.fee) > 0n && (
             <>
               <div className="h-px bg-border/50" />
               <div className="flex justify-between text-sm">
@@ -627,7 +637,7 @@ function VmDetailBody({
           <Card variant="crystalline">
             <CardContent className="p-3 text-center">
               <p className="text-[10px] font-heading text-foreground-muted tracking-wider uppercase mb-1">
-                Max Fee
+                {feeLabel(detail)}
               </p>
               <span className="text-sm font-mono font-semibold tabular-nums">
                 {toShards(detail.fee ?? 0) > 0n ? formatGas(detail.fee ?? 0) : "0"}
@@ -795,7 +805,10 @@ export function TransactionDetailPanel({
                       <p className="text-[10px] font-heading text-foreground-muted tracking-wider uppercase">
                         Fee
                       </p>
-                      <AmountDisplay amount={visibleDetail.fee ?? 0} size="sm" />
+                      <AmountDisplay
+                        amount={visibleDetail.fee ?? (paysNoFee(visibleDetail.txType) ? 0 : null)}
+                        size="sm"
+                      />
                     </div>
 
                     <div className="text-center">
