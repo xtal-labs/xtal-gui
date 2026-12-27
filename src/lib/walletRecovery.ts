@@ -12,6 +12,20 @@ export interface WalletSyncStatus {
   };
 }
 
+/**
+ * Show the wallet sync banner only when the wallet is more than one block
+ * behind the tip. A one-block gap is the normal lag between a new block
+ * landing and the wallet scan picking it up, so flagging it would flicker
+ * on every block. Heights are on the total (stems + leaves) axis.
+ */
+export function showWalletSyncBanner(status: WalletSyncStatus | null): boolean {
+  return (
+    !!status &&
+    (status.isSyncing || status.recovery.running) &&
+    status.targetHeight - status.currentHeight > 1
+  );
+}
+
 export function recoveryProgress(status: WalletSyncStatus | null) {
   if (!status?.recovery.running) return "Preparing recovery…";
   const { currentHeight, targetHeight, recovery } = status;

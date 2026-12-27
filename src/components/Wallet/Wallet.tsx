@@ -39,7 +39,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { recoveryProgress, type WalletSyncStatus } from "@/lib/walletRecovery";
+import { recoveryProgress, showWalletSyncBanner, type WalletSyncStatus } from "@/lib/walletRecovery";
 import { AmountDisplay, StatusBadge, TransactionList } from "@/components/common";
 import { TourButton } from "@/components/Tour";
 import { walletChapter } from "@/components/Tour/chapters/wallet";
@@ -1414,7 +1414,7 @@ export default function Wallet() {
         </div>
       )}
 
-      {walletSync && (walletSync.isSyncing || walletSync.recovery.running) && (
+      {walletSync && showWalletSyncBanner(walletSync) && (
         <div className="space-y-2 p-3 bg-muted/50 chamfered-sm" aria-live="polite">
           <div className="flex items-center justify-between text-sm">
             <span className="font-heading tracking-wide text-foreground-secondary">
