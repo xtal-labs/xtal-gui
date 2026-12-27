@@ -56,12 +56,13 @@ export const validatorChapter: TourChapter = {
           </p>
           <p>
             New stake is locked for at least{" "}
-            {leavesWithDuration(params.minStakeLockLeaves, params)} and shows as pending. It then
-            becomes active at the next epoch boundary; an epoch is {params.leavesPerEpoch} leaves.
+            {leavesWithDuration(params.minStakeLockLeaves, params)} and shows as pending.
+            Every {params.leavesPerEpoch} leaves, the network counts stake that has cleared
+            its stake lock if your validator meets the minimum.
           </p>
           <p>
             Choose Stake, enter the amount and review the details before signing. Submitting a
-            stake does not make it active immediately; watch the pending and active amounts here.
+            stake does not make it active immediately. Watch the pending and active amounts here.
           </p>
         </>
       ),
@@ -100,8 +101,8 @@ export const validatorChapter: TourChapter = {
       body: ({ params }) => (
         <>
           <p>
-            Unstake takes XTAL back out of your stake. Only stake that has passed its initial lock
-            can be withdrawn.
+            Check “Can unstake now” to see how much XTAL you can take out of your stake.
+            Active stake can include fruit rewards that are still locked.
           </p>
           <p>
             The unstaked coins are then locked for a further{" "}
@@ -120,15 +121,17 @@ export const validatorChapter: TourChapter = {
       fallbackTarget: "validator-wallet-cta",
       missingNote: NOT_LOADED_NOTE,
       title: "Fruit rewards",
-      body: () => (
+      body: ({ params }) => (
         <>
           <p>
             Rewards for the fruits you produce are added straight to your stake. There is nothing
             to claim.
           </p>
           <p>
-            They are subject to the same staking delay as manually created staking transactions, so
-            they show as pending first and then start counting on their own.
+            Rewards can count toward production at the first epoch boundary when they are at
+            least {params.minStakeLockLeaves} leaves old. They are also coinbase outputs, so
+            you can unstake them once they are {params.coinbaseMaturityLeaves} leaves old.
+            Both periods start when the reward lands.
           </p>
         </>
       ),

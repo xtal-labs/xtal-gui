@@ -4,6 +4,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StakeCard } from "../src/components/Validator/StakeCard";
+import { StakeSummary } from "../src/components/Validator/StakeSummary";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { tauriCommand } from "../src/hooks/useTauriCommand";
 import { recoveryProgress, type WalletSyncStatus } from "../src/lib/walletRecovery";
@@ -192,11 +193,55 @@ async function stakeCardRows(activeStake: number, balance: Record<string, unknow
     onStake() {},
     onUnstake() {},
   })));
+  return amountRows(markup);
+}
+
+function amountRows(markup: string) {
   const text = markup.replace(/<svg.*?<\/svg>/g, "").replace(/<[^>]*>/g, "|").replace(/\|+/g, "|");
   return Object.fromEntries(
     [...text.matchAll(/\|([^|\d]+)\|([\d,.]+) XTAL/g)].map(([, label, amount]) => [label, Number(amount.replaceAll(",", ""))])
   );
 }
+
+// Render the modal's balance summary directly because the dialog portal is client-only.
+function stakeModalRows(active: number, total: number, withdrawable: number) {
+  return amountRows(renderToStaticMarkup(createElement(TooltipProvider, null, createElement(StakeSummary, {
+    activeStake: xtal(active),
+    totalStake: xtal(total),
+    totalWithdrawable: xtal(withdrawable),
+    sponsoredStake: [],
+  }))));
+}
+
+test("active fruit rewards can still be locked on the default contract", async () => {
+  const card = await stakeCardRows(2020, {
+    total_stake: xtal(2030),
+    withdrawable_stake: xtal(2000),
+    pending_stake: xtal(30),
+  });
+  const modal = stakeModalRows(2020, 2030, 2000);
+  assert.deepEqual(modal, {
+    "Total stake": 2030,
+    "Active stake": 2020,
+    "Pending stake": 10,
+    "Can unstake now": 2000,
+    "Locked stake": 30,
+  });
+  assert.equal(card["Pending stake"], modal["Pending stake"]);
+
+  const nextEpoch = stakeModalRows(2030, 2030, 2000);
+  assert.equal(nextEpoch["Pending stake"], undefined);
+  assert.equal(nextEpoch["Locked stake"], 30);
+});
+
+test("the modal distinguishes unlocked stake awaiting activation from a recent unstake", () => {
+  const waiting = stakeModalRows(0, 2000, 2000);
+  assert.equal(waiting["Pending stake"], 2000);
+  assert.equal(waiting["Locked stake"], undefined);
+  const unstaked = stakeModalRows(2000, 500, 500);
+  assert.equal(unstaked["Pending stake"], undefined);
+  assert.equal(unstaked["Can unstake now"], 500);
+});
 
 test("the stake card gives every balance one row and hides the empty ones", async () => {
   assert.deepEqual(await stakeCardRows(0, {}), { Available: 0 });

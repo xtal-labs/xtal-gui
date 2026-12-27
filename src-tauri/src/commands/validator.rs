@@ -303,8 +303,8 @@ pub async fn get_validator_stake(
 pub struct ValidatorBalanceInfo {
     pub validator_address: String,
     pub available_balance: Shards, // UTXO balance (unstaked, available to stake)
-    pub withdrawable_stake: Shards, // Staked XTAL available to unstake
-    pub pending_stake: Shards,     // Immature stake not yet effective
+    pub withdrawable_stake: Shards, // Default contract stake available to unstake
+    pub pending_stake: Shards,     // Locked on the default contract, possibly active
     pub total_stake: Shards,       // Stake on every contract, mature + pending
     pub pending_unstake: Shards,   // Pending unstake (locked)
     pub immature_balance: Shards,  // Confirmed non-stake outputs not spendable yet

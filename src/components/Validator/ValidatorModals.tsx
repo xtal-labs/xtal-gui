@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Play, Plus, X, Eye, EyeOff, RefreshCw, AlertCircle, Minus, Download, ChevronDown } from "lucide-react";
-import { CardContent, CardHeader, CardTitle, CardDescription, ModalShell, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui";
+import { CardContent, CardHeader, CardTitle, CardDescription, ModalShell } from "@/components/ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -14,6 +14,7 @@ import { AmountDisplay } from "@/components/common";
 import { MnemonicInput } from "@/components/common/MnemonicInput";
 import { RecoveryPhraseDisplay } from "@/components/common/RecoveryPhraseDisplay";
 import { isValidXtalInput, formatXtalExact, toShards, type ShardAmount } from "@/lib/utils";
+import { StakeSummary, type SponsoredStakeRow } from "./StakeSummary";
 import type { ValidatorWalletCreationResult } from "@/types";
 
 // Modal IDs
@@ -30,13 +31,6 @@ interface FeeEstimate {
   inputCount: number;
   outputCount: number;
   feeRate: number;
-}
-
-/** One line in the stake summary for a contract the validator sponsors. */
-interface SponsoredStakeRow {
-  contract: string;
-  label: string;
-  total: ShardAmount;
 }
 
 /** A contract the validator can unstake from. `contract === null` is the canonical one. */
@@ -432,8 +426,7 @@ function StakeModal({
   availableBalance,
   totalStake,
   effectiveStake,
-  withdrawableStake,
-  pendingStake,
+  totalWithdrawable,
   feeEstimate,
   isFeeEstimating,
   feeEstimateError,
@@ -452,8 +445,7 @@ function StakeModal({
   availableBalance: ShardAmount;
   totalStake: ShardAmount;
   effectiveStake: ShardAmount;
-  withdrawableStake: ShardAmount;
-  pendingStake: ShardAmount;
+  totalWithdrawable: ShardAmount;
   feeEstimate: FeeEstimate | null;
   isFeeEstimating: boolean;
   feeEstimateError: string | null;
@@ -509,31 +501,16 @@ function StakeModal({
             />
           </div>
           <div className="text-sm text-foreground-muted bg-muted/50 p-3 chamfered-sm space-y-1">
-            <p>Available: <span className="font-mono font-semibold text-foreground">{formatXtalExact(availableBalance)} XTAL</span></p>
-            <p className="flex items-center gap-1.5">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="cursor-help decoration-dotted underline-offset-4 underline">Active stake</span>
-                </TooltipTrigger>
-                <TooltipContent className="max-w-[16rem] text-center">
-                  Active stake is what consensus counts for fruit production right now. It refreshes at each epoch boundary, so newly-matured stake activates on the next epoch.
-                </TooltipContent>
-              </Tooltip>
-              <span>(producing now):</span>
-              <span className="font-mono">{formatXtalExact(effectiveStake)} XTAL</span>
-            </p>
-            <p>Mature stake <span className="text-foreground-muted">(withdrawable)</span>: <span className="font-mono">{formatXtalExact(withdrawableStake)} XTAL</span></p>
-            {toShards(pendingStake) > 0n && (
-              <p className="text-warning">Pending stake <span className="opacity-80">(locked, maturing)</span>: <span className="font-mono">{formatXtalExact(pendingStake)} XTAL</span></p>
-            )}
-            {sponsoredStake.map((row) => (
-              <p key={row.contract} className="flex items-center justify-between gap-3">
-                <span className="truncate">Sponsoring {row.label}</span>
-                <span className="font-mono">{formatXtalExact(row.total)} XTAL</span>
-              </p>
-            ))}
-            <div className="h-px bg-border/60 my-2" />
-            <p>Total stake <span className="text-foreground-muted">(mature + pending)</span>: <span className="font-mono font-semibold text-foreground">{formatXtalExact(totalStake)} XTAL</span></p>
+            <div className="flex items-center justify-between gap-3">
+              <span>Available to stake</span>
+              <span className="font-mono font-semibold text-foreground">{formatXtalExact(availableBalance)} XTAL</span>
+            </div>
+            <StakeSummary
+              activeStake={effectiveStake}
+              totalStake={totalStake}
+              totalWithdrawable={totalWithdrawable}
+              sponsoredStake={sponsoredStake}
+            />
             <div className="h-px bg-border/60 my-2" />
             {sponsorTargetLabel && (
               <p className="flex items-center justify-between gap-3">
@@ -674,8 +651,8 @@ function UnstakeModal({
           </div>
           <div className="text-sm text-foreground-muted bg-muted/50 p-3 chamfered-sm space-y-1">
             <p>
-              Withdrawable stake
-              {selectedContract !== null && selectedOption && (
+              Can unstake now
+              {unstakeOptions.length > 1 && selectedOption && (
                 <span className="text-foreground-muted"> (on {selectedOption.label})</span>
               )}
               : <span className="font-mono font-semibold text-foreground">{formatXtalExact(selectedWithdrawable)} XTAL</span>

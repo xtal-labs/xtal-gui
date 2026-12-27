@@ -112,8 +112,8 @@ export interface SponsoredStakeEntry {
 export interface ValidatorBalanceInfo {
   validatorAddress: string;
   availableBalance: string;  // UTXO balance (unstaked, available to stake)
-  withdrawableStake: string; // Staked XTAL available to unstake
-  pendingStake: string;      // Immature stake not yet effective
+  withdrawableStake: string; // Default contract stake available to unstake
+  pendingStake: string;      // Locked on the default contract, possibly active
   totalStake: string;        // Stake on every contract, mature + pending
   pendingUnstake: string;    // Pending unstake (locked)
   immatureBalance: string;   // Confirmed non-stake outputs not spendable yet

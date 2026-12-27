@@ -362,7 +362,6 @@ export default function Validator() {
   const address = useValidatorStore((state) => state.address);
   const walletName = useValidatorStore((state) => state.walletName);
   const withdrawableStake = useValidatorStore((state) => state.withdrawableStake);
-  const pendingStake = useValidatorStore((state) => state.pendingStake);
   const totalStake = useValidatorStore((state) => state.totalStake);
   const effectiveStake = useValidatorStore((state) => state.effectiveStake);
   const availableBalance = useValidatorStore((state) => state.availableBalance);
@@ -578,7 +577,7 @@ export default function Validator() {
     (sum, entry) => sum + toShards(entry.mature),
     0n,
   );
-  const hasAnyWithdrawable = toShards(withdrawableStake) > 0n || otherContractsMature > 0n;
+  const totalWithdrawable = addShards(withdrawableStake, otherContractsMature);
 
   // Keep the unstake selection meaningful: drop a contract that vanished after a
   // refresh (fully unstaked), and when exactly one contract has withdrawable stake
@@ -1378,7 +1377,7 @@ export default function Validator() {
                 mature: entry.mature,
                 pending: entry.pending,
               }))}
-              canUnstake={hasAnyWithdrawable}
+              canUnstake={totalWithdrawable > 0n}
               hideBalances={hideBalances}
               onToggleHide={() => setHideBalances(!hideBalances)}
               onStake={() => openModal(MODAL_STAKE)}
@@ -1637,8 +1636,7 @@ export default function Validator() {
         availableBalance={availableBalance}
         totalStake={totalStake}
         effectiveStake={effectiveStake}
-        withdrawableStake={withdrawableStake}
-        pendingStake={pendingStake}
+        totalWithdrawable={totalWithdrawable}
         feeEstimate={stakeFeeEstimate}
         isFeeEstimating={isStakeFeeEstimating}
         feeEstimateError={stakeFeeEstimateError}

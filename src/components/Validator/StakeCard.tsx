@@ -3,7 +3,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AmountDisplay } from "@/components/common";
-import { formatXtalExact, addShards, subShards, toShards, type ShardAmount } from "@/lib/utils";
+import { formatXtalExact, addShards, toShards, type ShardAmount } from "@/lib/utils";
+import { ACTIVE_STAKE_HINT, PendingStakeRow } from "./StakeSummary";
 
 /** Stake the validator holds on one non-canonical ("sponsored") contract. */
 interface SponsoredStakeCardRow {
@@ -32,14 +33,6 @@ interface StakeCardProps {
 
 const MASKED_VALUE = "••••••";
 
-const ACTIVE_STAKE_HINT =
-  "Active stake is what consensus counts for fruit production right now, " +
-  "on every contract. It refreshes at each epoch boundary.";
-
-const PENDING_STAKE_HINT =
-  "Staked, but not counted by consensus yet. Stake counts from the first epoch " +
-  "boundary after its lock ends, provided your total then meets the network minimum.";
-
 function StakeCard({
   activeStake,
   totalStake,
@@ -53,8 +46,6 @@ function StakeCard({
   onStake,
   onUnstake,
 }: StakeCardProps) {
-  // Negative right after an unstake, which consensus counts until the epoch ends.
-  const pendingStake = subShards(totalStake, activeStake);
   // Confirmed but height-locked, as the wallet tab counts it: young rewards and
   // withdrawals, plus unstake returns still inside their lock.
   const immature = addShards(immatureBalance, pendingUnstake);
@@ -97,23 +88,7 @@ function StakeCard({
                   {hideBalances ? MASKED_VALUE : formatXtalExact(availableBalance)} XTAL
                 </span>
               </div>
-              {pendingStake > 0n && (
-                <div className="flex items-center justify-between gap-3">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="text-warning cursor-help decoration-dotted underline-offset-4 underline">
-                        Pending stake
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-[16rem] text-center">
-                      {PENDING_STAKE_HINT}
-                    </TooltipContent>
-                  </Tooltip>
-                  <span className="text-foreground">
-                    {hideBalances ? MASKED_VALUE : formatXtalExact(pendingStake)} XTAL
-                  </span>
-                </div>
-              )}
+              <PendingStakeRow activeStake={activeStake} totalStake={totalStake} hideBalances={hideBalances} />
               {sponsoredStake.map((row) => (
                 <div key={row.contract} className="flex items-center justify-between gap-3 text-foreground-muted">
                   <Tooltip>
@@ -125,10 +100,10 @@ function StakeCard({
                     <TooltipContent className="max-w-[18rem] text-center space-y-0.5">
                       <p className="font-mono break-all">{row.contract}</p>
                       <p>
-                        {hideBalances ? MASKED_VALUE : formatXtalExact(row.mature)} mature ·{" "}
-                        {hideBalances ? MASKED_VALUE : formatXtalExact(row.pending)} pending
+                        {hideBalances ? MASKED_VALUE : formatXtalExact(row.mature)} available to unstake ·{" "}
+                        {hideBalances ? MASKED_VALUE : formatXtalExact(row.pending)} locked
                       </p>
-                      <p>Part of your active or pending stake, not in addition to it.</p>
+                      <p>Included in your total stake.</p>
                     </TooltipContent>
                   </Tooltip>
                   <span className="text-foreground whitespace-nowrap">
