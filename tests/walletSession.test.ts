@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StakeCard } from "../src/components/Validator/StakeCard";
 import { StakeSummary } from "../src/components/Validator/StakeSummary";
+import { DepositUtxoPicker, selectedOutput } from "../src/components/Wallet/DepositUtxoPicker";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { tauriCommand } from "../src/hooks/useTauriCommand";
 import { recoveryProgress, type WalletSyncStatus } from "../src/lib/walletRecovery";
@@ -13,6 +14,7 @@ import { PAGE_SIZE } from "../src/lib/pagination";
 import { loadTransactionPage, refreshHistoryAfterReorg } from "../src/stores/transactionHistory";
 import { useValidatorStore } from "../src/stores/validatorStore";
 import { useWalletStore } from "../src/stores/walletStore";
+import type { WalletUtxoPage } from "../src/types/contract";
 
 Object.assign(globalThis, { window: {} });
 
@@ -29,6 +31,48 @@ function history(txid: string) {
     has_more: false,
   };
 }
+
+test("deposit selection follows the exact output and stops when it becomes unavailable", () => {
+  const coin = {
+    txid: "ab".repeat(32), vout: 0, amount: "1234567890", address: "owner",
+    confirmations: 2, isEligible: true,
+  };
+  const second = { ...coin, vout: 1 };
+  const selected = `${coin.txid}:1`;
+  assert.equal(selectedOutput([coin, second], selected), second);
+  assert.equal(selectedOutput([second, coin], selected), second);
+  assert.equal(selectedOutput([coin], selected), undefined);
+  assert.equal(selectedOutput([{ ...second, isEligible: false }], selected), undefined);
+});
+
+test("the deposit picker shows precise amounts, output indices and disabled reasons on a single page", async () => {
+  const txid = "ab".repeat(32);
+  const coin = { txid, amount: "1000000001", address: "owner", confirmations: 2 };
+  mockIPC(() => ({
+    outputs: [
+      { ...coin, vout: 1, is_eligible: true },
+      { ...coin, vout: 2, is_eligible: false, ineligible_reason: "immature coinbase" },
+    ],
+    total_count: PAGE_SIZE + 2,
+    eligible_count: PAGE_SIZE + 1,
+  }));
+  const result = await tauriCommand<WalletUtxoPage>("list_unspent_outputs", {
+    offset: PAGE_SIZE, limit: PAGE_SIZE,
+  });
+  const markup = renderToStaticMarkup(createElement(DepositUtxoPicker, {
+    result, page: 2, selected: `${txid}:1`, busy: false, error: null,
+    onRefresh() {}, onPageChange() {}, onSelect() {},
+  }));
+  const radios = markup.match(/<input[^>]+>/g) ?? [];
+  assert.equal(radios.length, 2);
+  assert.match(radios[0], /checked/);
+  assert.match(radios[1], /disabled/);
+  assert.match(markup, /1\.000000001 XTAL/);
+  assert.match(markup, /Output #1/);
+  assert.match(markup, /immature coinbase/);
+  assert.match(markup, /aria-label="Previous page"/);
+  assert.ok(markup.includes(`title="${txid}:1"`));
+});
 
 test("a reorg refreshes a loaded validator even without a main wallet", () => {
   useValidatorStore.getState().setLoaded(true, "validator", "validator-address");

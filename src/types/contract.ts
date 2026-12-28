@@ -125,6 +125,12 @@ export interface WalletUtxo {
   ineligibleReason?: string;
 }
 
+export interface WalletUtxoPage {
+  outputs: WalletUtxo[];
+  totalCount: number;
+  eligibleCount: number;
+}
+
 export interface CageConfig {
   address: string;
   withdrawFeeBps: number;

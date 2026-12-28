@@ -1394,13 +1394,45 @@ pub struct WalletUtxo {
     pub ineligible_reason: Option<String>,
 }
 
-/// List individual unspent outputs owned by the wallet.
+#[derive(Debug, Serialize)]
+pub struct WalletUtxoPage {
+    pub outputs: Vec<WalletUtxo>,
+    pub total_count: usize,
+    pub eligible_count: usize,
+}
+
+/// Keep the IPC payload bounded even for wallets with years of mining rewards.
+fn unspent_page(mut utxos: Vec<WalletUtxo>, offset: usize, limit: usize) -> WalletUtxoPage {
+    // Equal amounts are common. Break ties by outpoint so the address map's
+    // iteration order cannot move an output across pages between reads.
+    utxos.sort_unstable_by(|a, b| {
+        b.is_eligible
+            .cmp(&a.is_eligible)
+            .then(b.amount.cmp(&a.amount))
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then(a.vout.cmp(&b.vout))
+    });
+    WalletUtxoPage {
+        total_count: utxos.len(),
+        eligible_count: utxos.partition_point(|u| u.is_eligible),
+        outputs: utxos.into_iter().skip(offset).take(limit.min(50)).collect(),
+    }
+}
+
+/// List one page of unspent outputs owned by the wallet.
 ///
 /// No wallet unlock required — reads public keys from the wallet database.
 /// Returns each UTXO with eligibility info for CAGE deposit (consume_utxo).
 #[tauri::command]
-pub async fn list_unspent_outputs(state: State<'_, AppState>) -> Result<Vec<WalletUtxo>, String> {
-    wallet_read(&state, read_unspent_outputs).await
+pub async fn list_unspent_outputs(
+    state: State<'_, AppState>,
+    offset: usize,
+    limit: usize,
+) -> Result<WalletUtxoPage, String> {
+    wallet_read(&state, move |services| {
+        Ok(unspent_page(read_unspent_outputs(services)?, offset, limit))
+    })
+    .await
 }
 
 fn read_unspent_outputs(services: &Services) -> Result<Vec<WalletUtxo>, String> {
@@ -1509,13 +1541,6 @@ fn read_unspent_outputs(services: &Services) -> Result<Vec<WalletUtxo>, String> 
             });
         }
     }
-
-    // Sort: eligible first, then by amount descending
-    utxos.sort_by(|a, b| {
-        b.is_eligible
-            .cmp(&a.is_eligible)
-            .then(b.amount.cmp(&a.amount))
-    });
 
     Ok(utxos)
 }
@@ -4497,6 +4522,44 @@ mod tests {
     use xtal::vm::abi::AbiValue;
     use xtal::vm::{ContractEvent, PendingWithdrawal};
     use xtal::wallet::vm_sweep::PlannedSweepLeg;
+
+    #[test]
+    fn unspent_pages_keep_equal_value_outputs_in_stable_order() {
+        let coin = |txid: &str, vout, amount: u64, is_eligible| WalletUtxo {
+            txid: txid.into(),
+            vout,
+            amount: amount.into(),
+            address: "owner".into(),
+            confirmations: 1,
+            is_eligible,
+            ineligible_reason: None,
+        };
+        let mut coins = vec![
+            coin("c", 0, 100, false),
+            coin("b", 0, 10, true),
+            coin("a", 1, 10, true),
+            coin("a", 0, 10, true),
+            coin("d", 0, 20, true),
+        ];
+        let first = unspent_page(coins.clone(), 0, 2);
+        assert_eq!((first.total_count, first.eligible_count), (5, 4));
+        coins.reverse();
+        let next = unspent_page(coins.clone(), 2, 2);
+        let last = unspent_page(coins.clone(), 4, 2);
+        let points: Vec<_> = [first, next, last]
+            .into_iter()
+            .flat_map(|page| page.outputs)
+            .map(|u| (u.txid, u.vout))
+            .collect();
+        assert_eq!(
+            points,
+            [("d", 0), ("a", 0), ("a", 1), ("b", 0), ("c", 0)]
+                .map(|(txid, vout)| (txid.to_string(), vout))
+        );
+        assert!(unspent_page(coins, 5, 2).outputs.is_empty());
+        let many = (0..100).map(|i| coin("a", i, 5, true)).collect();
+        assert_eq!(unspent_page(many, 0, usize::MAX).outputs.len(), 50);
+    }
 
     #[test]
     fn send_recipient_keeps_the_address_kind() {
