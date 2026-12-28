@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   Wallet as WalletIcon,
   Plus,
@@ -467,7 +467,10 @@ export default function Wallet() {
     };
   }, [isLoaded, walletName, refreshWalletData]);
 
-  const handleGenerateVmAddress = async () => {
+  // The handlers and elements below go to the memoized account and transaction
+  // lists. They keep their identity between renders so that a store update
+  // those lists do not depend on does not re-render them.
+  const handleGenerateVmAddress = useCallback(async () => {
     try {
       const address = await tauriCommand<string>("generate_vm_address");
       addVmAddress(address);
@@ -484,9 +487,9 @@ export default function Wallet() {
         duration: 5000,
       });
     }
-  };
+  }, [addToast, addVmAddress, setVmBalance]);
 
-  const fetchTransactionPage = async (page: number) => {
+  const fetchTransactionPage = useCallback(async (page: number) => {
     const requestedPage = normalizePage(page);
     transactionPageRef.current = requestedPage;
     setPageLoading(true);
@@ -507,9 +510,9 @@ export default function Wallet() {
       });
       setPageLoading(false);
     }
-  };
+  }, [addToast, setPageLoading]);
 
-  const fetchVmTransactionPage = async (page: number) => {
+  const fetchVmTransactionPage = useCallback(async (page: number) => {
     const requestedPage = normalizePage(page);
     vmTransactionPageRef.current = requestedPage;
     setVmPageLoading(true);
@@ -530,31 +533,40 @@ export default function Wallet() {
       });
       setVmPageLoading(false);
     }
-  };
+  }, [addToast, setVmPageLoading, setVmTransactionPage]);
 
-  const handleUtxoTransactionFilterChange = (value: string) => {
-    if (!isUtxoTransactionFilter(value) || value === utxoTransactionFilterRef.current) {
-      return;
-    }
+  const handleUtxoTransactionFilterChange = useCallback(
+    (value: string) => {
+      if (!isUtxoTransactionFilter(value) || value === utxoTransactionFilterRef.current) {
+        return;
+      }
 
-    utxoTransactionFilterRef.current = value;
-    transactionPageRef.current = 1;
-    setUtxoTransactionFilter(value);
-    refreshWalletData(1, undefined, value);
-  };
+      utxoTransactionFilterRef.current = value;
+      transactionPageRef.current = 1;
+      setUtxoTransactionFilter(value);
+      refreshWalletData(1, undefined, value);
+    },
+    [refreshWalletData]
+  );
 
   // Selecting an address narrows the history below to it, from page one.
-  const handleSelectUtxoAddress = (address: string | null) => {
-    setSelectedAddress(address);
-    fetchTransactionPage(1);
-  };
+  const handleSelectUtxoAddress = useCallback(
+    (address: string | null) => {
+      setSelectedAddress(address);
+      fetchTransactionPage(1);
+    },
+    [fetchTransactionPage, setSelectedAddress]
+  );
 
-  const handleSelectVmAccount = (address: string | null) => {
-    setSelectedVmAccount(address);
-    fetchVmTransactionPage(1);
-  };
+  const handleSelectVmAccount = useCallback(
+    (address: string | null) => {
+      setSelectedVmAccount(address);
+      fetchVmTransactionPage(1);
+    },
+    [fetchVmTransactionPage, setSelectedVmAccount]
+  );
 
-  const utxoAccountEntries: AccountListEntry[] = addresses.map((addr) => ({
+  const utxoAccountEntries: AccountListEntry[] = useMemo(() => addresses.map((addr) => ({
     address: addr.address,
     balance: addr.spendable,
     locked: addr.locked,
@@ -576,9 +588,9 @@ export default function Wallet() {
         )}
       </>
     ),
-  }));
+  })), [addresses]);
 
-  const vmAccountEntries: AccountListEntry[] = vmAddresses.map((addr) => ({
+  const vmAccountEntries: AccountListEntry[] = useMemo(() => vmAddresses.map((addr) => ({
     address: addr.address,
     balance: addr.balance,
     order: addr.order ?? 0,
@@ -587,7 +599,33 @@ export default function Wallet() {
         {addr.label}
       </Badge>
     ) : undefined,
-  }));
+  })), [vmAddresses]);
+
+  const utxoAccountActions = useMemo(
+    () => (
+      <>
+        <Button variant="ghost" size="sm" onClick={() => openModal(MODAL_MULTISIG)}>
+          <ShieldCheck className="h-4 w-4 mr-1" />
+          Multisig
+        </Button>
+        <Button variant="ghost" size="sm" onClick={() => openModal(MODAL_RECEIVE)}>
+          <Plus className="h-4 w-4 mr-1" />
+          New Address
+        </Button>
+      </>
+    ),
+    [openModal]
+  );
+
+  const vmAccountActions = useMemo(
+    () => (
+      <Button variant="ghost" size="sm" onClick={handleGenerateVmAddress}>
+        <Plus className="h-4 w-4 mr-1" />
+        New Address
+      </Button>
+    ),
+    [handleGenerateVmAddress]
+  );
 
   const handleLoadWallet = async () => {
     if (!selectedWallet) {
@@ -972,7 +1010,7 @@ export default function Wallet() {
   // Sub-tab content renderers
   // =========================================================================
 
-  const renderUtxoTransactionFilter = () => {
+  const utxoTransactionFilterControl = useMemo(() => {
     const selectedFilter =
       UTXO_TRANSACTION_FILTERS.find((option) => option.value === utxoTransactionFilter) ??
       UTXO_TRANSACTION_FILTERS[0];
@@ -1009,7 +1047,7 @@ export default function Wallet() {
         </DropdownMenu>
       </div>
     );
-  };
+  }, [utxoTransactionFilter, handleUtxoTransactionFilterChange]);
 
   const renderUtxoContent = () => (
     <>
@@ -1117,18 +1155,7 @@ export default function Wallet() {
         selectedHint="Sends spend from the selected address, change returns to it, and the history below shows only its transactions."
         unselectedHint="Select an address to send from it alone and see its history."
         emptyText="No addresses yet"
-        actions={
-          <>
-            <Button variant="ghost" size="sm" onClick={() => openModal(MODAL_MULTISIG)}>
-              <ShieldCheck className="h-4 w-4 mr-1" />
-              Multisig
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => openModal(MODAL_RECEIVE)}>
-              <Plus className="h-4 w-4 mr-1" />
-              New Address
-            </Button>
-          </>
-        }
+        actions={utxoAccountActions}
       />
 
       {/* Transaction History */}
@@ -1137,7 +1164,7 @@ export default function Wallet() {
           transactions={transactions}
           surface="utxo"
           title="TRANSACTIONS"
-          headerAction={renderUtxoTransactionFilter()}
+          headerAction={utxoTransactionFilterControl}
           currentPage={transactionPagination.currentPage}
           totalPages={Math.ceil(transactionPagination.totalCount / transactionPagination.pageSize)}
           isLoading={transactionPagination.isLoading}
@@ -1238,12 +1265,7 @@ export default function Wallet() {
         selectedHint="Sends, withdrawals and contract calls use the selected account, and the history below shows only its transactions."
         unselectedHint="Select an account to send, withdraw or call contracts from it alone and see its history."
         emptyText="No VM addresses yet"
-        actions={
-          <Button variant="ghost" size="sm" onClick={handleGenerateVmAddress}>
-            <Plus className="h-4 w-4 mr-1" />
-            New Address
-          </Button>
-        }
+        actions={vmAccountActions}
       />
 
       {/* VM Transaction History */}

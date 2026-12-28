@@ -1,3 +1,4 @@
+import { memo, useMemo, useState } from "react";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -9,7 +10,7 @@ import {
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { AmountDisplay, HashDisplay } from "@/components/common";
-import { cn, compareShards, toShards, type ShardAmount } from "@/lib/utils";
+import { cn, toShards, type ShardAmount } from "@/lib/utils";
 
 export type BalanceSortOrder = "desc" | "asc";
 
@@ -50,6 +51,16 @@ interface AccountListProps {
   "data-tour"?: string;
 }
 
+/**
+ * Rows mounted at first, and added each time the list is scrolled to its end.
+ * A wallet that has mined for a long time holds thousands of addresses, and
+ * mounting them all at once is what made the panel slow to appear.
+ */
+export const ROW_BATCH = 50;
+
+/** How close to the end of the list, in pixels, a scroll adds the next batch. */
+const NEXT_BATCH_MARGIN = 200;
+
 function isEmpty(entry: AccountListEntry): boolean {
   return toShards(entry.balance) === 0n && toShards(entry.locked) === 0n;
 }
@@ -57,9 +68,48 @@ function isEmpty(entry: AccountListEntry): boolean {
 /** Entries by balance in `order`, ties kept in catalog order. */
 function sortByBalance(entries: AccountListEntry[], order: BalanceSortOrder): AccountListEntry[] {
   const direction = order === "desc" ? -1 : 1;
-  return [...entries].sort(
-    (a, b) => direction * compareShards(a.balance, b.balance) || a.order - b.order
-  );
+  // Read each balance once, not once per comparison.
+  return entries
+    .map((entry) => ({ entry, balance: toShards(entry.balance) }))
+    .sort((a, b) =>
+      a.balance === b.balance
+        ? a.entry.order - b.entry.order
+        : a.balance < b.balance
+          ? -direction
+          : direction
+    )
+    .map(({ entry }) => entry);
+}
+
+/**
+ * The entries the list offers, in display order, and whether any is empty.
+ * Hiding empty entries never hides the selected one.
+ */
+export function listedEntries(
+  entries: AccountListEntry[],
+  sortOrder: BalanceSortOrder,
+  hideEmpty: boolean,
+  selected: string | null
+): { listed: AccountListEntry[]; hasEmpty: boolean } {
+  const empty = new Set(entries.filter(isEmpty));
+  const kept = hideEmpty
+    ? entries.filter((entry) => !empty.has(entry) || entry.address === selected)
+    : entries;
+  return { listed: sortByBalance(kept, sortOrder), hasEmpty: empty.size > 0 };
+}
+
+/**
+ * The rows to mount: the first `shown` listed entries, and the selected one
+ * wherever it falls, so the current source is always in the list.
+ */
+export function mountedEntries(
+  listed: AccountListEntry[],
+  shown: number,
+  selected: string | null
+): AccountListEntry[] {
+  return listed.length <= shown
+    ? listed
+    : listed.filter((entry, index) => index < shown || entry.address === selected);
 }
 
 interface AccountRowProps {
@@ -115,11 +165,80 @@ function AccountRow({ isSelected, onSelect, balance, locked, className, children
   );
 }
 
+interface AccountRowsProps {
+  /** Every entry the list offers, in display order. */
+  listed: AccountListEntry[];
+  allLabel: string;
+  totalBalance: ShardAmount;
+  selected: string | null;
+  onSelect: (address: string | null) => void;
+}
+
+/** The scrolling rows: one batch at first, another each time the end is reached. */
+function AccountRows({ listed, allLabel, totalBalance, selected, onSelect }: AccountRowsProps) {
+  const [shown, setShown] = useState(ROW_BATCH);
+  const rows = mountedEntries(listed, shown, selected);
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Send from"
+      className="space-y-2 max-h-64 overflow-y-auto pr-1"
+      onScroll={(e) => {
+        const list = e.currentTarget;
+        const toEnd = list.scrollHeight - list.scrollTop - list.clientHeight;
+        if (shown < listed.length && toEnd < NEXT_BATCH_MARGIN) {
+          // From this render's count, so a burst of scroll events adds one batch.
+          setShown(shown + ROW_BATCH);
+        }
+      }}
+    >
+      <AccountRow
+        isSelected={selected === null}
+        onSelect={() => onSelect(null)}
+        balance={totalBalance}
+      >
+        <Layers className="h-4 w-4 shrink-0 text-foreground-muted" />
+        <span className="text-sm text-foreground">{allLabel}</span>
+        <span className="text-xs text-foreground-muted">automatic</span>
+      </AccountRow>
+      {rows.map((entry) => (
+        <AccountRow
+          key={entry.address}
+          isSelected={selected === entry.address}
+          onSelect={entry.balance === null ? undefined : () => onSelect(entry.address)}
+          balance={entry.balance}
+          locked={entry.locked}
+          className={entry.className}
+        >
+          {entry.icon}
+          <HashDisplay
+            hash={entry.address}
+            truncate={false}
+            showTooltip={false}
+            className="min-w-0"
+          />
+          {entry.badges}
+        </AccountRow>
+      ))}
+      {rows.length < listed.length && (
+        <p className="py-1 text-center text-xs text-foreground-muted">
+          Showing {rows.length.toLocaleString()} of {listed.length.toLocaleString()}. Scroll for
+          more.
+        </p>
+      )}
+    </div>
+  );
+}
+
 /**
  * A wallet's addresses with their balances. Selecting one makes it the
  * source every write on that side of the wallet draws from.
+ *
+ * Memoized: the wallet panel re-renders on every store update, and this list
+ * only needs to follow its own props.
  */
-export function AccountList({
+export const AccountList = memo(function AccountList({
   title,
   entries,
   allLabel,
@@ -136,11 +255,10 @@ export function AccountList({
   actions,
   "data-tour": dataTour,
 }: AccountListProps) {
-  const visible = sortByBalance(
-    hideEmpty ? entries.filter((entry) => !isEmpty(entry) || entry.address === selected) : entries,
-    sortOrder
+  const { listed, hasEmpty } = useMemo(
+    () => listedEntries(entries, sortOrder, hideEmpty, selected),
+    [entries, sortOrder, hideEmpty, selected]
   );
-  const hasEmpty = entries.some(isEmpty);
 
   return (
     <Card variant="crystalline" data-tour={dataTour}>
@@ -186,38 +304,17 @@ export function AccountList({
         {entries.length === 0 ? (
           <p className="text-center text-foreground-muted py-4 font-heading">{emptyText}</p>
         ) : (
-          <div role="radiogroup" aria-label="Send from" className="space-y-2 max-h-64 overflow-y-auto pr-1">
-            <AccountRow
-              isSelected={selected === null}
-              onSelect={() => onSelect(null)}
-              balance={totalBalance}
-            >
-              <Layers className="h-4 w-4 shrink-0 text-foreground-muted" />
-              <span className="text-sm text-foreground">{allLabel}</span>
-              <span className="text-xs text-foreground-muted">automatic</span>
-            </AccountRow>
-            {visible.map((entry) => (
-              <AccountRow
-                key={entry.address}
-                isSelected={selected === entry.address}
-                onSelect={entry.balance === null ? undefined : () => onSelect(entry.address)}
-                balance={entry.balance}
-                locked={entry.locked}
-                className={entry.className}
-              >
-                {entry.icon}
-                <HashDisplay
-                  hash={entry.address}
-                  truncate={false}
-                  showTooltip={false}
-                  className="min-w-0"
-                />
-                {entry.badges}
-              </AccountRow>
-            ))}
-          </div>
+          <AccountRows
+            // A new order or filter is a new list: start again from its top.
+            key={`${sortOrder}:${hideEmpty}`}
+            listed={listed}
+            allLabel={allLabel}
+            totalBalance={totalBalance}
+            selected={selected}
+            onSelect={onSelect}
+          />
         )}
       </CardContent>
     </Card>
   );
-}
+});

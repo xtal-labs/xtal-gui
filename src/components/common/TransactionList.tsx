@@ -1,4 +1,4 @@
-import { useState, useCallback, type ReactNode } from "react";
+import { memo, useState, useCallback, type ReactNode } from "react";
 import { tauriCommand } from "@/hooks/useTauriCommand";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { TransactionRow } from "./TransactionRow";
@@ -70,8 +70,11 @@ function filterTransactionsBySurface(
  *
  * Used by both Wallet and Validator panels to display transaction history
  * with clickable rows that open a detailed view.
+ *
+ * Memoized: its panels re-render on every store update, and a page of rows
+ * only needs to follow its own props.
  */
-export function TransactionList({
+export const TransactionList = memo(function TransactionList({
   transactions,
   surface,
   title = "TRANSACTIONS",
@@ -191,6 +194,6 @@ export function TransactionList({
       />
     </>
   );
-}
+});
 
 export default TransactionList;

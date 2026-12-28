@@ -13,6 +13,7 @@
     "test:phrase": "esbuild tests/recoveryPhrase.test.ts --bundle --platform=node --outfile=node_modules/.cache/recoveryPhrase.test.cjs && node node_modules/.cache/recoveryPhrase.test.cjs",
     "test:address": "esbuild tests/address.test.ts --bundle --platform=node --outfile=node_modules/.cache/address.test.cjs && node node_modules/.cache/address.test.cjs",
     "test:wallet": "esbuild tests/walletSession.test.ts --bundle --platform=node --outfile=node_modules/.cache/walletSession.test.cjs && node node_modules/.cache/walletSession.test.cjs",
+    "test:accounts": "esbuild tests/accountList.test.ts --bundle --platform=node --outfile=node_modules/.cache/accountList.test.cjs && node node_modules/.cache/accountList.test.cjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
