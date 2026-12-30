@@ -240,7 +240,7 @@ fn handle_blockchain_event(app: &AppHandle, event: BlockchainEvent) {
 
         // Node-internal mempool re-injection; the recovered transactions
         // re-enter as pending, which the existing pending-tx flow covers.
-        BlockchainEvent::FruitsAbandoned { transactions } => {
+        BlockchainEvent::FruitsAbandoned { transactions, .. } => {
             debug!(
                 "{} transactions recovered from abandoned fruits",
                 transactions.len()

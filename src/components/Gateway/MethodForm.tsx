@@ -174,6 +174,7 @@ export function MethodForm({ method, contractAddress }: MethodFormProps) {
           contractAddress,
           method: method.name,
           data,
+          value: payableValueXtal,
           caller: selectedVmAccount ?? undefined,
         });
         limit = Number(estimate.gasEstimate);

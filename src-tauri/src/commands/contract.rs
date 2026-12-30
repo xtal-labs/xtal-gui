@@ -679,7 +679,10 @@ pub async fn query_contract(
     value: Option<String>,
     gas_limit: Option<u64>,
 ) -> Result<QueryResult, String> {
-    let _ = value; // Simulation always uses value=0 (no balance required)
+    let send_value = match &value {
+        Some(v) => parse_xtal_to_shards(v)?,
+        None => 0,
+    };
     let contract_addr = decode_hex_address(&contract_address)?;
     let caller_addr = match &caller {
         Some(c) => decode_hex_address(c)?,
@@ -699,6 +702,7 @@ pub async fn query_contract(
             contract_addr,
             &method,
             &call_data,
+            send_value,
             gas_limit.unwrap_or(500_000),
         )
         .map_err(|e| format!("Simulation failed: {}", e))?
@@ -765,14 +769,23 @@ pub async fn get_contract_info(
 /// `FruitType::Apple` regardless of the contract's actual shard, passed a
 /// zero anchor stem (wrong for UTXO-consuming methods), padded 20% instead
 /// of 25%, and applied no `MIN_CALL_GAS` floor.
+///
+/// `value` is the XTAL the call will send, as the decimal string the user
+/// typed. The dry run sends it too, so a payable method is measured on the
+/// path it will take.
 #[tauri::command]
 pub async fn estimate_contract_gas(
     state: State<'_, AppState>,
     contract_address: String,
     method: String,
     data: Option<String>,
+    value: Option<String>,
     caller: Option<String>,
 ) -> Result<GasEstimate, String> {
+    let send_value = match &value {
+        Some(v) => parse_xtal_to_shards(v)?,
+        None => 0,
+    };
     let contract_addr = decode_hex_address(&contract_address)?;
     let call_data = match &data {
         Some(d) => hex::decode(d).map_err(|_| "Invalid data hex".to_string())?,
@@ -790,7 +803,14 @@ pub async fn estimate_contract_gas(
     let estimate = state
         .services
         .blockchain()
-        .estimate_call_gas(caller_pkh, contract_addr, &method, &call_data, None)
+        .estimate_call_gas(
+            caller_pkh,
+            contract_addr,
+            &method,
+            &call_data,
+            send_value,
+            None,
+        )
         .map_err(|e| format!("Gas estimation failed: {}", e))?;
 
     let fee_estimate = estimate
